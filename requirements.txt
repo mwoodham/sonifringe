@@ -1,0 +1,28 @@
+# SoniFringe - Interferometer Sonification System
+# Install with: pip install -r requirements.txt
+
+# Core dependencies
+PyQt6>=6.4.0
+numpy>=1.21.0
+
+# Audio (Phase 2)
+sounddevice>=0.4.6
+scipy>=1.9.0
+
+# Camera capture
+opencv-python>=4.7.0
+pyobjc-framework-AVFoundation>=9.0; sys_platform == "darwin"  # macOS camera names
+pyobjc-framework-Cocoa>=9.0; sys_platform == "darwin"  # macOS dock icon
+
+# Image processing
+Pillow>=9.0.0  # Icon generation
+
+# MIDI control
+mido>=1.2.10
+python-rtmidi>=1.4.9
+
+# Optional: Advanced audio synthesis
+# pyo>=1.0.5
+
+# Optional: OSC communication
+# python-osc>=1.8.0
