@@ -14,7 +14,7 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QIcon, QShortcut, QKeySequence
 
 from .generator import InterferenceGenerator
-from .analysis import FFTAnalyzer
+from .analysis import FFTAnalyzer, LineProfileAnalyzer
 from .audio import AudioEngine, Mixer, PresetManager
 from .capture import CameraCapture
 from .midi import MidiInputThread, MidiOutputPort, MidiMappingManager, MidiLearnController
@@ -40,8 +40,11 @@ class SoniFringeWindow(QMainWindow):
         from .config import PATTERN_WIDTH, PATTERN_HEIGHT
         self.generator = InterferenceGenerator(PATTERN_WIDTH, PATTERN_HEIGHT)
 
-        # Initialize FFT analyzer
+        # Initialize FFT analyzer (kept as a named attribute so UI controls
+        # can adjust FFT size / window / peak prominence directly) and wrap
+        # it in the pluggable analyzer list run by the video path each frame.
         self.analyzer = FFTAnalyzer(fft_size=512)
+        self.analyzers = [LineProfileAnalyzer(self.analyzer)]
 
         # Initialize audio engine and mixer
         self.audio_engine = AudioEngine()
@@ -67,9 +70,6 @@ class SoniFringeWindow(QMainWindow):
         # Animation state
         self.animating = False
         self.animation_speed = 0.05
-
-        # Previous line for motion detection
-        self._prev_line = None
 
         # Smoothed line position (inverted: fader up = line up)
         self._line_pos_target = 0.5
@@ -2359,53 +2359,47 @@ class SoniFringeWindow(QMainWindow):
                     contrast_line = (sim_line.astype(float) * (1 - b) +
                                      cam_raw_line.astype(float) * b)
 
-        # Perform FFT analysis (contrast from the pre-tonal line when available)
-        fft_result = self.analyzer.analyze(line, contrast_line=contrast_line)
+        # Run the analyzer list (FFT/fringe/motion analysis; contrast from the
+        # pre-tonal line when available) and merge their feature output.
+        context = {'contrast_line': contrast_line}
+        features = {}
+        for analyzer in self.analyzers:
+            features.update(analyzer.analyze(pattern, line, context))
 
         # Update FFT display
-        self.fft_display.update_spectrum(fft_result['magnitudes'])
+        self.fft_display.update_spectrum(features['fft.magnitudes'])
 
         # Update info labels
         self.dominant_freq_label.setText(
-            f"Dominant: bin {fft_result['dominant_freq']} "
-            f"({fft_result['dominant_freq_norm']:.3f})"
+            f"Dominant: bin {features['fft.dominant_bin']} "
+            f"({features['fft.dominant_freq_norm']:.3f})"
         )
         self.centroid_label.setText(
-            f"Centroid: {fft_result['spectral_centroid']:.4f}"
+            f"Centroid: {features['fft.spectral_centroid']:.4f}"
         )
         self.spacing_label.setText(
-            f"Spacing: {fft_result['fringe_spacing']:.1f} px"
+            f"Spacing: {features['fringe.spacing']:.1f} px"
         )
         self.contrast_label.setText(
-            f"Contrast: {fft_result['contrast']:.2f}"
+            f"Contrast: {features['fringe.contrast']:.2f}"
         )
 
         # Update pattern display with fringe peaks and contrast (for overlay)
-        self.pattern_display.set_fringe_peaks(fft_result.get('fringe_peaks'))
-        self.pattern_display.set_contrast(fft_result.get('contrast', 0.5))
+        self.pattern_display.set_fringe_peaks(features.get('fringe.peaks'))
+        self.pattern_display.set_contrast(features.get('fringe.contrast', 0.5))
 
         # Update analysis terminal
-        num_peaks = len(fft_result.get('fringe_peaks', []))
         self.analysis_terminal.update_metrics(
-            spacing=fft_result['fringe_spacing'],
-            contrast=fft_result['contrast'],
-            centroid=fft_result['spectral_centroid'],
-            num_peaks=num_peaks,
-            visibility=fft_result.get('fringe_visibility', 0.0)
+            spacing=features['fringe.spacing'],
+            contrast=features['fringe.contrast'],
+            centroid=features['fft.spectral_centroid'],
+            num_peaks=features['fringe.num_peaks'],
+            visibility=features.get('fringe.visibility', 0.0)
         )
 
-        # Calculate motion
-        motion = 0.0
-        if self._prev_line is not None and len(line) == len(self._prev_line):
-            diff = np.abs(line.astype(float) - self._prev_line.astype(float))
-            motion = np.mean(diff) / 255.0
-        self._prev_line = line.copy()
-
-        # Feed data to audio engine
+        # Publish merged features to the audio engine's feature bus
         if self.audio_engine.running:
-            self.audio_engine.set_fft_data(fft_result)
-            self.audio_engine.set_line_data(line)
-            self.audio_engine.set_motion_data(motion)
+            self.audio_engine.publish_features(features)
 
     # === Presets ===
 

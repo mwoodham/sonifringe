@@ -7,6 +7,7 @@ import numpy as np
 import sounddevice as sd
 from threading import Lock
 from ..config import SAMPLE_RATE, BLOCK_SIZE, NUM_CHANNELS
+from ..analysis.features import FeatureBus, features_to_legacy
 from .effects import EffectsChain
 
 
@@ -26,11 +27,10 @@ class AudioEngine:
         self.synths = []  # List of synth objects with generate() method
         self.mixer = None  # Mixer object
 
-        # Thread-safe data sharing
-        self._lock = Lock()
-        self._fft_data = None
-        self._line_data = None
-        self._motion_data = 0.0
+        # Thread-safe data sharing: analysis features live on the feature bus.
+        # Analyzers publish namespaced features (video thread); the audio
+        # callback reads a cheap snapshot (see analysis/features.py).
+        self.feature_bus = FeatureBus()
 
         # Master output
         self.master_volume = 0.8
@@ -79,8 +79,20 @@ class AudioEngine:
         self._scope_buffer = np.zeros(self._scope_buffer_size, dtype=np.float32)
         self._scope_lock = Lock()
 
+    def publish_features(self, features):
+        """Publish analyzer features to the bus (called from video thread).
+
+        Arrays are copied at publish time by the bus, so the audio-side
+        snapshot stays copy-free.
+        """
+        self.feature_bus.publish(features)
+
+    def get_features(self):
+        """Get the raw feature snapshot (for feature-aware consumers)."""
+        return self.feature_bus.snapshot()
+
     def set_fft_data(self, fft_result):
-        """Update FFT data (called from video thread).
+        """Compat shim: publish an FFTAnalyzer result dict to the feature bus.
 
         Args:
             fft_result: Full FFT analysis result dict containing:
@@ -90,37 +102,30 @@ class AudioEngine:
                 - contrast: Fringe visibility (0-1)
                 - dominant_freq, spectral_centroid, etc.
         """
-        with self._lock:
-            # Deep copy the dict and its arrays
-            self._fft_data = {
-                'magnitudes': fft_result['magnitudes'].copy(),
-                'phases': fft_result['phases'].copy() if fft_result.get('phases') is not None else None,
-                'fringe_spacing': fft_result.get('fringe_spacing', 30.0),
-                'contrast': fft_result.get('contrast', 0.5),
-                'num_peaks': len(fft_result.get('fringe_peaks', [])),
-                'dominant_freq': fft_result.get('dominant_freq', 0),
-                'dominant_freq_norm': fft_result.get('dominant_freq_norm', 0.1),
-                'spectral_centroid': fft_result.get('spectral_centroid', 0.0),
-            }
+        phases = fft_result.get('phases')
+        self.feature_bus.publish({
+            'fft.magnitudes': fft_result['magnitudes'],
+            'fft.phases': phases if phases is not None else None,
+            'fringe.spacing': fft_result.get('fringe_spacing', 30.0),
+            'fringe.contrast': fft_result.get('contrast', 0.5),
+            'fringe.num_peaks': len(fft_result.get('fringe_peaks', [])),
+            'fft.dominant_bin': fft_result.get('dominant_freq', 0),
+            'fft.dominant_freq_norm': fft_result.get('dominant_freq_norm', 0.1),
+            'fft.spectral_centroid': fft_result.get('spectral_centroid', 0.0),
+        })
 
     def set_line_data(self, line):
-        """Update raw line data (called from video thread)."""
-        with self._lock:
-            self._line_data = line.copy()
+        """Compat shim: publish the raw line profile to the feature bus."""
+        self.feature_bus.publish({'line.profile': line})
 
     def set_motion_data(self, motion):
-        """Update motion amount (called from video thread)."""
-        with self._lock:
-            self._motion_data = float(motion)
+        """Compat shim: publish the motion amount to the feature bus."""
+        self.feature_bus.publish({'motion.amount': float(motion)})
 
     def get_data(self):
-        """Get current data (called from audio thread)."""
-        with self._lock:
-            return {
-                'fft': self._fft_data,
-                'line': self._line_data,
-                'motion': self._motion_data
-            }
+        """Get current data in the legacy {'fft','line','motion'} shape
+        (called from audio thread; keeps the mixer and gates unchanged)."""
+        return features_to_legacy(self.feature_bus.snapshot())
 
     def _audio_callback(self, outdata, frames, time, status):
         """Audio callback - runs in high-priority thread."""

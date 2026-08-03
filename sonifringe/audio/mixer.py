@@ -4,6 +4,7 @@ Audio Mixer
 """
 
 import numpy as np
+from ..analysis.features import features_to_legacy
 from .additive import AdditiveSynth
 from .waveform import WaveformSynth
 from .fm import FMSynth
@@ -83,6 +84,14 @@ class Mixer:
         self.synths['waveform'].update(line_data, fft_data)
         self.synths['fm'].update(fft_data, line_data)
         self.synths['motion'].update(line_data, motion_value)
+
+    def update_features(self, features):
+        """v2 entry point: update synths from a FeatureBus snapshot.
+
+        Delegates to the existing legacy-dict dispatch so behavior is
+        identical to update().
+        """
+        self.update(features_to_legacy(features))
 
     def process(self, data, num_samples, sample_rate):
         """Process all channels and return mixed output."""
