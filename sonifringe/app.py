@@ -7,7 +7,8 @@ import cv2
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QGroupBox, QTabWidget, QFrame, QSplitter,
-    QComboBox, QCheckBox, QPushButton, QScrollArea, QDoubleSpinBox
+    QComboBox, QCheckBox, QPushButton, QScrollArea, QDoubleSpinBox,
+    QGridLayout
 )
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QIcon, QShortcut, QKeySequence
@@ -16,10 +17,11 @@ from .generator import InterferenceGenerator
 from .analysis import FFTAnalyzer
 from .audio import AudioEngine, Mixer, PresetManager
 from .capture import CameraCapture
-from .midi import MidiInputThread, MidiMappingManager, MidiLearnController
+from .midi import MidiInputThread, MidiOutputPort, MidiMappingManager, MidiLearnController
 from .widgets import (
     LabeledSlider, PatternDisplay, LineProfileDisplay,
-    FFTDisplay, MixerWidget, MidiCheckBox
+    FFTDisplay, MixerWidget, MidiCheckBox, MidiButton,
+    AnalysisTerminal, AudioVisualizer
 )
 
 
@@ -29,7 +31,7 @@ class SoniFringeWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SoniFringe - Interferometer Sonification")
-        self.setMinimumSize(1200, 800)
+        self.setMinimumSize(1360, 800)
 
         # Set application icon
         self._setup_icon()
@@ -53,7 +55,9 @@ class SoniFringeWindow(QMainWindow):
 
         # Initialize MIDI system
         self.midi_input = MidiInputThread()
+        self.midi_output = MidiOutputPort()
         self.midi_mapping = MidiMappingManager()
+        self.midi_mapping.set_output_port(self.midi_output)
         self.midi_learn = MidiLearnController(self.midi_mapping)
 
         # Initialize camera capture
@@ -66,6 +70,10 @@ class SoniFringeWindow(QMainWindow):
 
         # Previous line for motion detection
         self._prev_line = None
+
+        # Smoothed line position (inverted: fader up = line up)
+        self._line_pos_target = 0.5
+        self._line_pos_current = 0.5
 
         # Setup UI
         self._setup_ui()
@@ -107,8 +115,8 @@ class SoniFringeWindow(QMainWindow):
 
         # Main layout with splitter
         main_layout = QHBoxLayout(central)
-        main_layout.setContentsMargins(8, 8, 8, 8)
-        main_layout.setSpacing(8)
+        main_layout.setContentsMargins(8, 8, 8, 2)
+        main_layout.setSpacing(6)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         main_layout.addWidget(splitter)
@@ -117,7 +125,7 @@ class SoniFringeWindow(QMainWindow):
         left_widget = QWidget()
         left_layout = QVBoxLayout(left_widget)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(8)
+        left_layout.setSpacing(4)
 
         # Pattern display
         pattern_frame = QFrame()
@@ -136,7 +144,7 @@ class SoniFringeWindow(QMainWindow):
         line_layout.setContentsMargins(4, 4, 4, 4)
 
         line_label = QLabel("Extracted Line Profile")
-        line_label.setStyleSheet("color: #666666; font-size: 10px;")
+        line_label.setStyleSheet("color: #50a090; font-size: 10px;")
         line_layout.addWidget(line_label)
 
         self.line_display = LineProfileDisplay()
@@ -150,21 +158,43 @@ class SoniFringeWindow(QMainWindow):
         fft_layout.setContentsMargins(4, 4, 4, 4)
 
         fft_label = QLabel("FFT Spectrum (Spatial Frequencies)")
-        fft_label.setStyleSheet("color: #666666; font-size: 10px;")
+        fft_label.setStyleSheet("color: #50a090; font-size: 10px;")
         fft_layout.addWidget(fft_label)
 
         self.fft_display = FFTDisplay()
         fft_layout.addWidget(self.fft_display)
         left_layout.addWidget(fft_frame)
 
+        # Analysis terminal
+        self.analysis_terminal = AnalysisTerminal()
+        left_layout.addWidget(self.analysis_terminal)
+
+        # Audio visualizer (scope + synth activity)
+        self.audio_visualizer = AudioVisualizer()
+        left_layout.addWidget(self.audio_visualizer)
+
         splitter.addWidget(left_widget)
 
         # Right side - Controls
         right_widget = QWidget()
-        right_widget.setMaximumWidth(420)
+        right_widget.setMaximumWidth(480)
         right_layout = QVBoxLayout(right_widget)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(8)
+
+        # Macro controls at top (always visible)
+        right_layout.addWidget(self._create_macro_controls())
+
+        # Global MIDI activity indicator - shows the last parameter touched via MIDI,
+        # across all tabs, so it can be read at a glance during performance.
+        self.midi_activity_label = QLabel("MIDI: —")
+        self.midi_activity_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.midi_activity_label.setStyleSheet(
+            "QLabel { background-color: #1e1e1e; color: #6a6a6a; padding: 4px 8px;"
+            " border-radius: 4px; font-family: 'Menlo', 'Monaco', 'Courier New';"
+            " font-size: 13px; }")
+        self.midi_activity_label.setToolTip("Last parameter changed via MIDI (any tab).")
+        right_layout.addWidget(self.midi_activity_label)
 
         # Tab widget for organized controls
         tabs = QTabWidget()
@@ -185,7 +215,135 @@ class SoniFringeWindow(QMainWindow):
         splitter.addWidget(right_widget)
 
         # Set initial splitter sizes
-        splitter.setSizes([800, 420])
+        splitter.setSizes([800, 480])
+
+        # Reflect synth/engine defaults in the freshly-built UI (e.g. spacing->pitch,
+        # contrast->brightness). Without a saved session this is the only sync, so
+        # the checkboxes match the actual synth state from the start.
+        self._sync_ui_from_mixer(skip_midi_feedback=True)
+
+    def _create_macro_controls(self):
+        """Create macro control sliders for performance adjustments."""
+        frame = QFrame()
+        frame.setObjectName("macro_frame")
+        frame.setStyleSheet("""
+            #macro_frame {
+                background-color: #1a1a2a;
+                border: 1px solid #333;
+                border-radius: 4px;
+                padding: 4px;
+            }
+        """)
+
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(4)
+
+        # Header
+        header = QLabel("Performance Macros")
+        header.setStyleSheet("font-weight: bold; font-size: 11px; color: #80a0c0;")
+        header.setToolTip("Macro controls that adjust multiple parameters at once.\n"
+                         "These are relative nudges - moving up/down adjusts\n"
+                         "target parameters by the same delta.")
+        layout.addWidget(header)
+
+        # Horizontal layout for the three macros
+        macros_row = QHBoxLayout()
+        macros_row.setSpacing(12)
+
+        # Track previous values for delta calculation
+        self._macro_prev_values = {}
+
+        # Complexity macro (harmonic richness)
+        self.macro_complexity = LabeledSlider("Complexity", 0, 1, 0.5, decimals=2)
+        self.macro_complexity.setToolTip("Harmonic complexity across all synths.\n"
+                                         "Affects: Wave Fold, FM Depth, Op2 Amount")
+        self.macro_complexity.setMidiParamId("macro_complexity")
+        self._macro_prev_values['complexity'] = 0.5
+        self.macro_complexity.valueChanged.connect(
+            lambda v: self._on_macro_changed('complexity', v))
+        macros_row.addWidget(self.macro_complexity)
+
+        # Texture macro (movement/grain)
+        self.macro_texture = LabeledSlider("Texture", 0, 1, 0.5, decimals=2)
+        self.macro_texture.setToolTip("Movement and grain across all synths.\n"
+                                      "Affects: Add Spread, Wave Spread, FM Chaos, Smoothing (inverse)")
+        self.macro_texture.setMidiParamId("macro_texture")
+        self._macro_prev_values['texture'] = 0.5
+        self.macro_texture.valueChanged.connect(
+            lambda v: self._on_macro_changed('texture', v))
+        macros_row.addWidget(self.macro_texture)
+
+        # Harshness macro (aggressive character)
+        self.macro_harshness = LabeledSlider("Harshness", 0, 1, 0.5, decimals=2)
+        self.macro_harshness.setToolTip("Brightness and aggression across all synths.\n"
+                                        "Affects: Brightness, Tilt, Wave Fold, FM Feedback")
+        self.macro_harshness.setMidiParamId("macro_harshness")
+        self._macro_prev_values['harshness'] = 0.5
+        self.macro_harshness.valueChanged.connect(
+            lambda v: self._on_macro_changed('harshness', v))
+        macros_row.addWidget(self.macro_harshness)
+
+        layout.addLayout(macros_row)
+        return frame
+
+    def _on_macro_changed(self, macro_name, new_value):
+        """Handle macro slider change - apply delta to controlled parameters."""
+        prev_value = self._macro_prev_values.get(macro_name, 0.5)
+        delta = new_value - prev_value
+        self._macro_prev_values[macro_name] = new_value
+
+        if abs(delta) < 0.001:
+            return  # No significant change
+
+        # Define macro mappings: (widget, sensitivity, min, max, synth_name, method_name)
+        # Sensitivity = fraction of target range to adjust per full macro sweep
+        # e.g., 1.0 means full macro movement adjusts target by 100% of its range
+        # Positive = same direction, negative = inverse
+        macro_mappings = {
+            'complexity': [
+                (self.wave_fold, 1.0, 0.0, 1.0, 'waveform', 'set_fold_amount'),
+                (self.fm_depth, 1.0, 0.0, 40.0, 'fm', 'set_max_mod_index'),
+                (self.fm_op2_amount, 1.0, 0.0, 1.0, 'fm', 'set_op2_amount'),
+            ],
+            'texture': [
+                (self.add_spread, 1.0, 0.0, 1.0, 'additive', 'set_spread'),
+                (self.wave_spread, 1.0, 0.0, 1.0, 'waveform', 'set_spread'),
+                (self.fm_chaos, 1.0, 0.0, 1.0, 'fm', 'set_chaos_response'),
+                (self.wave_smoothing, -0.8, 0.0, 1.0, 'waveform', 'set_smoothing'),  # Inverse
+            ],
+            'harshness': [
+                (self.add_brightness, 1.0, 0.0, 1.0, 'additive', 'set_brightness'),
+                (self.add_tilt, 1.0, -1.0, 1.0, 'additive', 'set_tilt'),
+                (self.wave_brightness, 1.0, 0.0, 1.0, 'waveform', 'set_brightness'),
+                (self.wave_fold, 0.8, 0.0, 1.0, 'waveform', 'set_fold_amount'),
+                (self.fm_feedback, 0.8, 0.0, 1.0, 'fm', 'set_feedback'),
+            ],
+        }
+
+        mappings = macro_mappings.get(macro_name, [])
+
+        for widget, sensitivity, min_val, max_val, synth_name, method_name in mappings:
+            # Calculate new value
+            current = widget.value()
+            adjustment = delta * sensitivity * (max_val - min_val)
+            new_val = current + adjustment
+            new_val = max(min_val, min(max_val, new_val))  # Clamp
+
+            # Update widget (block signals to prevent feedback)
+            widget.blockSignals(True)
+            widget.setValue(new_val)
+            widget.blockSignals(False)
+
+            # Apply to synth
+            synth = self.mixer.get_synth(synth_name)
+            if synth and hasattr(synth, method_name):
+                getattr(synth, method_name)(new_val)
+
+            # Send MIDI feedback for the affected parameter
+            param_id = widget.getMidiParamId() if hasattr(widget, 'getMidiParamId') else None
+            if param_id:
+                self.midi_mapping.send_feedback_from_widget(param_id)
 
     def _create_input_tab(self):
         """Create the input source tab (camera/simulator blend)."""
@@ -295,7 +453,7 @@ class SoniFringeWindow(QMainWindow):
             lambda v: self.camera.set_brightness(v))
         corrections_layout.addWidget(self.cam_brightness)
 
-        self.cam_contrast = LabeledSlider("Contrast", 0.5, 2.0, 1.0)
+        self.cam_contrast = LabeledSlider("Contrast", 0.5, 4.0, 1.0)
         self.cam_contrast.valueChanged.connect(
             lambda v: self.camera.set_contrast(v))
         corrections_layout.addWidget(self.cam_contrast)
@@ -355,7 +513,7 @@ class SoniFringeWindow(QMainWindow):
         self.midi_learn_btn.setObjectName("midiLearnBtn")
         self.midi_learn_btn.setCheckable(True)
         self.midi_learn_btn.setToolTip(
-            "Enable MIDI Learn mode.\n"
+            "Enable MIDI Learn mode (⌘M).\n"
             "Click a control, then move a MIDI CC to map it.\n"
             "Right-click a control to clear its mapping."
         )
@@ -374,6 +532,20 @@ class SoniFringeWindow(QMainWindow):
         midi_learn_row.addWidget(self.midi_clear_all_btn)
 
         midi_layout.addLayout(midi_learn_row)
+
+        # MIDI options row
+        midi_options_row = QHBoxLayout()
+        self.midi_invert_toggles = QCheckBox("Invert Toggle LEDs")
+        self.midi_invert_toggles.setToolTip(
+            "Invert the on/off logic for MIDI toggle buttons.\n"
+            "Use this if your controller's LEDs are backwards\n"
+            "(e.g., LED on when checkbox is off)."
+        )
+        self.midi_invert_toggles.toggled.connect(
+            lambda v: MidiCheckBox.set_global_invert(v))
+        midi_options_row.addWidget(self.midi_invert_toggles)
+        midi_options_row.addStretch()
+        midi_layout.addLayout(midi_options_row)
 
         layout.addWidget(midi_group)
 
@@ -597,6 +769,18 @@ class SoniFringeWindow(QMainWindow):
             lambda v: self.fft_display.set_log_scale(v))
         fft_layout.addWidget(self.log_scale_check)
 
+        # Peak detection threshold - how strong a peak must be to count as a fringe.
+        # Raise this if laser speckle is registering as fringes when there are none.
+        self.peak_threshold_slider = LabeledSlider("Peak Threshold", 1, 60, 10, decimals=0)
+        self.peak_threshold_slider.setToolTip(
+            "How strongly a peak must stand out to count as a fringe.\n"
+            "Higher = stricter: ignores laser speckle/noise (fewer false fringes).\n"
+            "Lower = more sensitive.\n"
+            "Also controls the audio fringe-presence gate.")
+        self.peak_threshold_slider.valueChanged.connect(
+            lambda v: self.analyzer.set_peak_prominence(v))
+        fft_layout.addWidget(self.peak_threshold_slider)
+
         layout.addWidget(fft_group)
 
         # FFT info display
@@ -684,6 +868,39 @@ class SoniFringeWindow(QMainWindow):
         self.audio_stats_label.setStyleSheet("color: #888; font-family: monospace; font-size: 11px;")
         audio_layout.addWidget(self.audio_stats_label)
 
+        # Fringe gate envelope - how fast the volume responds to fringe presence.
+        self.gate_attack_slider = LabeledSlider("Gate Attack (ms)", 20, 3000, 850, decimals=0)
+        self.gate_attack_slider.setToolTip(
+            "How fast the volume rises when fringes appear.\n"
+            "Low = brief fringe pulses snap up to full volume (loud pulsing).\n"
+            "High = slow swell in.")
+        self.gate_attack_slider.valueChanged.connect(
+            lambda v: self.audio_engine.set_gate_attack_ms(v))
+        audio_layout.addWidget(self.gate_attack_slider)
+
+        self.gate_release_slider = LabeledSlider("Gate Release (ms)", 20, 2000, 150, decimals=0)
+        self.gate_release_slider.setToolTip(
+            "How fast the volume falls when fringes vanish.\n"
+            "Low = tight, snappy gating/pulsing.\n"
+            "High = gentle fade out.")
+        self.gate_release_slider.valueChanged.connect(
+            lambda v: self.audio_engine.set_gate_release_ms(v))
+        audio_layout.addWidget(self.gate_release_slider)
+
+        self.gate_sensitivity_slider = LabeledSlider("Gate Sensitivity", 0.0, 1.0, 0.45, decimals=2)
+        self.gate_sensitivity_slider.setToolTip(
+            "How easily fringe contrast reaches full volume.\n"
+            "Higher = louder: full volume at fainter fringes.\n"
+            "Lower = only the clearest fringes reach full volume.")
+        self.gate_sensitivity_slider.valueChanged.connect(
+            lambda v: self.audio_engine.set_gate_sensitivity(v))
+        audio_layout.addWidget(self.gate_sensitivity_slider)
+
+        # Apply the slider defaults to the engine so they match from the start.
+        self.audio_engine.set_gate_attack_ms(self.gate_attack_slider.value())
+        self.audio_engine.set_gate_release_ms(self.gate_release_slider.value())
+        self.audio_engine.set_gate_sensitivity(self.gate_sensitivity_slider.value())
+
         layout.addWidget(audio_group)
 
         # Mixer widget
@@ -707,12 +924,12 @@ class SoniFringeWindow(QMainWindow):
         presets_group = QGroupBox("Audio Presets")
         presets_layout = QVBoxLayout(presets_group)
 
-        # 8 preset buttons in a row
+        # 8 preset buttons in a row (MIDI-mappable)
         preset_btn_row = QHBoxLayout()
         preset_btn_row.setSpacing(6)
         self.preset_buttons = []
         for i in range(8):
-            btn = QPushButton(str(i + 1))
+            btn = MidiButton(str(i + 1))
             btn.setMinimumWidth(32)
             btn.setMinimumHeight(28)
             btn.setCheckable(False)
@@ -721,6 +938,21 @@ class SoniFringeWindow(QMainWindow):
             self.preset_buttons.append(btn)
             preset_btn_row.addWidget(btn)
         presets_layout.addLayout(preset_btn_row)
+
+        # Direct Mode: one-click "honest sonification" routing. Foregrounds the
+        # engines tied most directly to the fringes (additive + waveform), maps
+        # spacing->pitch and contrast->brightness, and arms the fringe gate.
+        self.direct_mode_btn = QPushButton("Direct Mode")
+        self.direct_mode_btn.setToolTip(
+            "Honest sonification routing for performance:\n"
+            "- Foregrounds the direct engines (additive + waveform)\n"
+            "- Fringe spacing -> pitch, fringe contrast -> brightness\n"
+            "- Pulls back FM/motion (set their faders up for extra colour)\n"
+            "- Arms the fringe gate (no fringes = silence)")
+        self.direct_mode_btn.setStyleSheet(
+            "QPushButton { background-color: #3a6a4a; color: white; font-weight: bold; }")
+        self.direct_mode_btn.clicked.connect(self._apply_direct_mode)
+        presets_layout.addWidget(self.direct_mode_btn)
 
         # Save mode toggle and transition time
         preset_controls_row = QHBoxLayout()
@@ -783,109 +1015,56 @@ class SoniFringeWindow(QMainWindow):
         sync_label.setStyleSheet("color: #888; font-size: 11px; margin-top: 4px;")
         tuning_layout.addWidget(sync_label)
 
-        # Additive sync row
-        add_sync_row = QHBoxLayout()
-        self.add_sync_check = QCheckBox("Additive")
-        self.add_sync_check.setToolTip("Lock Additive synth to harmonic mode based on global fundamental.")
-        self.add_sync_check.toggled.connect(self._on_tuning_sync_changed)
-        add_sync_row.addWidget(self.add_sync_check)
-        add_sync_row.addSpacing(12)
-        self.add_sync_oct_label = QLabel("Oct:")
-        add_sync_row.addWidget(self.add_sync_oct_label)
-        self.add_sync_octave = QComboBox()
-        self.add_sync_octave.addItems(["-3", "-2", "-1", "0", "+1", "+2", "+3"])
-        self.add_sync_octave.setCurrentIndex(3)  # Default to 0
-        self.add_sync_octave.setToolTip("Octave offset from fundamental.")
-        self.add_sync_octave.currentIndexChanged.connect(self._on_tuning_sync_changed)
-        add_sync_row.addWidget(self.add_sync_octave)
-        add_sync_row.addSpacing(8)
-        self.add_sync_detune_label = QLabel("Detune:")
-        add_sync_row.addWidget(self.add_sync_detune_label)
-        self.add_sync_detune = LabeledSlider("", -100, 100, 0, decimals=0, show_label=False, show_value=True)
-        self.add_sync_detune.setToolTip("Fine detune in cents (-100 to +100).\n±100 cents = ±1 semitone.")
-        self.add_sync_detune.setFixedWidth(120)
-        self.add_sync_detune.valueChanged.connect(self._on_tuning_sync_changed)
-        add_sync_row.addWidget(self.add_sync_detune)
-        add_sync_row.addStretch()
-        tuning_layout.addLayout(add_sync_row)
+        # Sync controls laid out in an aligned grid so columns line up and the
+        # octave slider gets generous room; detune sits in its own column on the right.
+        # Columns: 0 checkbox | 1 "Oct:" | 2 octave slider (stretches) | 3 "Detune:" | 4 detune slider
+        sync_grid = QGridLayout()
+        sync_grid.setHorizontalSpacing(8)
+        sync_grid.setVerticalSpacing(4)
+        # Both slider columns stretch evenly so neither gets cramped.
+        sync_grid.setColumnStretch(2, 1)  # octave slider column
+        sync_grid.setColumnStretch(4, 1)  # detune slider column
 
-        # Waveform sync row
-        wave_sync_row = QHBoxLayout()
-        self.wave_sync_check = QCheckBox("Waveform")
-        self.wave_sync_check.setToolTip("Lock Waveform synth frequency to global fundamental.")
-        self.wave_sync_check.toggled.connect(self._on_tuning_sync_changed)
-        wave_sync_row.addWidget(self.wave_sync_check)
-        wave_sync_row.addSpacing(12)
-        self.wave_sync_oct_label = QLabel("Oct:")
-        wave_sync_row.addWidget(self.wave_sync_oct_label)
-        self.wave_sync_octave = QComboBox()
-        self.wave_sync_octave.addItems(["-3", "-2", "-1", "0", "+1", "+2", "+3"])
-        self.wave_sync_octave.setCurrentIndex(3)
-        self.wave_sync_octave.setToolTip("Octave offset from fundamental.")
-        self.wave_sync_octave.currentIndexChanged.connect(self._on_tuning_sync_changed)
-        wave_sync_row.addWidget(self.wave_sync_octave)
-        wave_sync_row.addSpacing(8)
-        self.wave_sync_detune_label = QLabel("Detune:")
-        wave_sync_row.addWidget(self.wave_sync_detune_label)
-        self.wave_sync_detune = LabeledSlider("", -100, 100, 0, decimals=0, show_label=False, show_value=True)
-        self.wave_sync_detune.setToolTip("Fine detune in cents (-100 to +100).\n±100 cents = ±1 semitone.")
-        self.wave_sync_detune.setFixedWidth(120)
-        self.wave_sync_detune.valueChanged.connect(self._on_tuning_sync_changed)
-        wave_sync_row.addWidget(self.wave_sync_detune)
-        wave_sync_row.addStretch()
-        tuning_layout.addLayout(wave_sync_row)
+        def _make_sync_row(grid_row, name, tip):
+            check = MidiCheckBox(name)
+            check.setToolTip(tip)
+            check.toggled.connect(self._on_tuning_sync_changed)
+            oct_label = QLabel("Oct:")
+            octave = LabeledSlider("", -3, 3, 0, decimals=0, show_label=False, show_value=True)
+            octave.setToolTip("Octave offset from fundamental (drag with mouse or MIDI-map).")
+            octave.setMinimumWidth(90)
+            # Octave value is only 1-2 chars (-3..3); keep its readout tight so the
+            # number hugs the slider instead of leaving a wide gap.
+            octave.value_label.setMinimumWidth(20)
+            octave.setCompanionLabel(oct_label)  # "Oct:" turns blue when mapped
+            octave.valueChanged.connect(self._on_tuning_sync_changed)
+            det_label = QLabel("Detune:")
+            detune = LabeledSlider("", -100, 100, 0, decimals=0, show_label=False, show_value=True)
+            detune.setToolTip("Fine detune in cents (-100 to +100).\n±100 cents = ±1 semitone.")
+            detune.setMinimumWidth(120)
+            detune.setCompanionLabel(det_label)  # "Detune:" turns blue when mapped
+            detune.valueChanged.connect(self._on_tuning_sync_changed)
+            sync_grid.addWidget(check, grid_row, 0)
+            sync_grid.addWidget(oct_label, grid_row, 1)
+            sync_grid.addWidget(octave, grid_row, 2)
+            sync_grid.addWidget(det_label, grid_row, 3)
+            sync_grid.addWidget(detune, grid_row, 4)
+            return check, oct_label, octave, det_label, detune
 
-        # FM sync row
-        fm_sync_row = QHBoxLayout()
-        self.fm_sync_check = QCheckBox("FM")
-        self.fm_sync_check.setToolTip("Lock FM carrier frequency to global fundamental.")
-        self.fm_sync_check.toggled.connect(self._on_tuning_sync_changed)
-        fm_sync_row.addWidget(self.fm_sync_check)
-        fm_sync_row.addSpacing(12)
-        self.fm_sync_oct_label = QLabel("Oct:")
-        fm_sync_row.addWidget(self.fm_sync_oct_label)
-        self.fm_sync_octave = QComboBox()
-        self.fm_sync_octave.addItems(["-3", "-2", "-1", "0", "+1", "+2", "+3"])
-        self.fm_sync_octave.setCurrentIndex(3)
-        self.fm_sync_octave.setToolTip("Octave offset from fundamental.")
-        self.fm_sync_octave.currentIndexChanged.connect(self._on_tuning_sync_changed)
-        fm_sync_row.addWidget(self.fm_sync_octave)
-        fm_sync_row.addSpacing(8)
-        self.fm_sync_detune_label = QLabel("Detune:")
-        fm_sync_row.addWidget(self.fm_sync_detune_label)
-        self.fm_sync_detune = LabeledSlider("", -100, 100, 0, decimals=0, show_label=False, show_value=True)
-        self.fm_sync_detune.setToolTip("Fine detune in cents (-100 to +100).\n±100 cents = ±1 semitone.")
-        self.fm_sync_detune.setFixedWidth(120)
-        self.fm_sync_detune.valueChanged.connect(self._on_tuning_sync_changed)
-        fm_sync_row.addWidget(self.fm_sync_detune)
-        fm_sync_row.addStretch()
-        tuning_layout.addLayout(fm_sync_row)
+        (self.add_sync_check, self.add_sync_oct_label, self.add_sync_octave,
+         self.add_sync_detune_label, self.add_sync_detune) = _make_sync_row(
+            0, "Additive", "Lock Additive synth to harmonic mode based on global fundamental.")
+        (self.wave_sync_check, self.wave_sync_oct_label, self.wave_sync_octave,
+         self.wave_sync_detune_label, self.wave_sync_detune) = _make_sync_row(
+            1, "Waveform", "Lock Waveform synth frequency to global fundamental.")
+        (self.fm_sync_check, self.fm_sync_oct_label, self.fm_sync_octave,
+         self.fm_sync_detune_label, self.fm_sync_detune) = _make_sync_row(
+            2, "FM", "Lock FM carrier frequency to global fundamental.")
+        (self.motion_sync_check, self.motion_sync_oct_label, self.motion_sync_octave,
+         self.motion_sync_detune_label, self.motion_sync_detune) = _make_sync_row(
+            3, "Motion", "Lock Motion pulse pitch to global fundamental.")
 
-        # Motion sync row
-        motion_sync_row = QHBoxLayout()
-        self.motion_sync_check = QCheckBox("Motion")
-        self.motion_sync_check.setToolTip("Lock Motion pulse pitch to global fundamental.")
-        self.motion_sync_check.toggled.connect(self._on_tuning_sync_changed)
-        motion_sync_row.addWidget(self.motion_sync_check)
-        motion_sync_row.addSpacing(12)
-        self.motion_sync_oct_label = QLabel("Oct:")
-        motion_sync_row.addWidget(self.motion_sync_oct_label)
-        self.motion_sync_octave = QComboBox()
-        self.motion_sync_octave.addItems(["-3", "-2", "-1", "0", "+1", "+2", "+3"])
-        self.motion_sync_octave.setCurrentIndex(3)
-        self.motion_sync_octave.setToolTip("Octave offset from fundamental.")
-        self.motion_sync_octave.currentIndexChanged.connect(self._on_tuning_sync_changed)
-        motion_sync_row.addWidget(self.motion_sync_octave)
-        motion_sync_row.addSpacing(8)
-        self.motion_sync_detune_label = QLabel("Detune:")
-        motion_sync_row.addWidget(self.motion_sync_detune_label)
-        self.motion_sync_detune = LabeledSlider("", -100, 100, 0, decimals=0, show_label=False, show_value=True)
-        self.motion_sync_detune.setToolTip("Fine detune in cents (-100 to +100).\n±100 cents = ±1 semitone.")
-        self.motion_sync_detune.setFixedWidth(120)
-        self.motion_sync_detune.valueChanged.connect(self._on_tuning_sync_changed)
-        motion_sync_row.addWidget(self.motion_sync_detune)
-        motion_sync_row.addStretch()
-        tuning_layout.addLayout(motion_sync_row)
+        tuning_layout.addLayout(sync_grid)
 
         layout.addWidget(tuning_group)
 
@@ -932,6 +1111,26 @@ class SoniFringeWindow(QMainWindow):
             lambda v: self.mixer.get_synth('additive').set_tilt(v))
         layout.addWidget(self.add_tilt)
 
+        # Sub-oscillator row
+        sub_row = QHBoxLayout()
+        self.add_sub_level = LabeledSlider("Sub", 0, 1, 0, decimals=2)
+        self.add_sub_level.setToolTip("Sub-oscillator level for warmth/body.\n"
+                                      "Adds a sine wave below the fundamental.")
+        self.add_sub_level.valueChanged.connect(
+            lambda v: self.mixer.get_synth('additive').set_sub_level(v))
+        sub_row.addWidget(self.add_sub_level)
+
+        sub_oct_label = QLabel("Oct:")
+        sub_row.addWidget(sub_oct_label)
+        self.add_sub_octave = QComboBox()
+        self.add_sub_octave.addItems(['-1', '-2'])
+        self.add_sub_octave.setToolTip("Sub-oscillator octave.\n-1 = one octave below\n-2 = two octaves below")
+        self.add_sub_octave.currentTextChanged.connect(
+            lambda v: self.mixer.get_synth('additive').set_sub_octave(int(v)))
+        self.add_sub_octave.setFixedWidth(50)
+        sub_row.addWidget(self.add_sub_octave)
+        layout.addLayout(sub_row)
+
         self.add_smoothing = LabeledSlider("Smoothing", 0.01, 1, 0.3)
         self.add_smoothing.setToolTip("How quickly amplitudes respond to FFT changes.\n"
                                       "Low = slow/pad-like, smooth evolving tones\n"
@@ -966,7 +1165,7 @@ class SoniFringeWindow(QMainWindow):
         layout.addLayout(add_wave_row)
 
         # Harmonic mode
-        self.add_harmonic = QCheckBox("Harmonic Mode")
+        self.add_harmonic = MidiCheckBox("Harmonic Mode")
         self.add_harmonic.setToolTip("Lock oscillators to harmonic series.\n"
                                      "Creates pitched, musical tones instead of\n"
                                      "noise-like textures from arbitrary frequencies.")
@@ -977,8 +1176,7 @@ class SoniFringeWindow(QMainWindow):
         self.add_fundamental.setToolTip("Base frequency when in Harmonic Mode (Hz).\n"
                                         "All oscillators become multiples of this pitch.\n"
                                         "110 Hz = A2, a good starting point.")
-        self.add_fundamental.valueChanged.connect(
-            lambda v: self.mixer.get_synth('additive').set_fundamental(v))
+        self.add_fundamental.valueChanged.connect(self._on_add_fundamental_changed)
         layout.addWidget(self.add_fundamental)
 
         # Intuitive mapping checkboxes (on same row with spacing)
@@ -1005,6 +1203,17 @@ class SoniFringeWindow(QMainWindow):
             lambda v: self.mixer.get_synth('additive').set_contrast_to_brightness(v))
         self.add_contrast_brightness.toggled.connect(self._on_contrast_brightness_changed)
         add_intuitive_row.addWidget(self.add_contrast_brightness)
+
+        self.add_spacing_timbre = MidiCheckBox("Spacing → Timbre")
+        self.add_spacing_timbre.setMidiParamId("add_spacing_timbre")
+        self.add_spacing_timbre.setToolTip("STABLE MODE: Fringe spacing controls brightness, not pitch.\n"
+                                           "Narrow fringes = bright/sharp sound\n"
+                                           "Wide fringes = dark/smooth sound\n"
+                                           "Hear the spacing move without the pitch wandering.")
+        self.add_spacing_timbre.toggled.connect(
+            lambda v: self.mixer.get_synth('additive').set_spacing_to_brightness(v))
+        self.add_spacing_timbre.toggled.connect(self._on_spacing_timbre_changed)
+        add_intuitive_row.addWidget(self.add_spacing_timbre)
 
         add_intuitive_row.addStretch()
         layout.addLayout(add_intuitive_row)
@@ -1084,6 +1293,30 @@ class SoniFringeWindow(QMainWindow):
             lambda v: self.mixer.get_synth('waveform').set_morph_rate(v))
         layout.addWidget(self.wave_morph_rate)
 
+        self.wave_sub_level = LabeledSlider("Sub Level", 0, 1, 0)
+        self.wave_sub_level.setToolTip("Sub-oscillator level for warmth/body.\n"
+                                       "Adds a pure sine one octave below.\n"
+                                       "0 = off, 1 = full sub level")
+        self.wave_sub_level.valueChanged.connect(
+            lambda v: self.mixer.get_synth('waveform').set_sub_level(v))
+        layout.addWidget(self.wave_sub_level)
+
+        self.wave_spread = LabeledSlider("Spread", 0, 1, 0)
+        self.wave_spread.setToolTip("Unison detune for thickness.\n"
+                                    "Multiple slightly detuned voices.\n"
+                                    "0 = single voice, 1 = wide chorus")
+        self.wave_spread.valueChanged.connect(
+            lambda v: self.mixer.get_synth('waveform').set_spread(v))
+        layout.addWidget(self.wave_spread)
+
+        self.wave_fold = LabeledSlider("Wave Fold", 0, 1, 0)
+        self.wave_fold.setToolTip("Wave folding for harmonic richness.\n"
+                                  "0 = pure waveform (what you see)\n"
+                                  "Higher = adds harmonics via folding")
+        self.wave_fold.valueChanged.connect(
+            lambda v: self.mixer.get_synth('waveform').set_fold_amount(v))
+        layout.addWidget(self.wave_fold)
+
         # Separator
         layout.addSpacing(8)
 
@@ -1096,14 +1329,13 @@ class SoniFringeWindow(QMainWindow):
                             "Classic FM synthesis responsive to pattern quality.")
         layout.addWidget(fm_label)
 
-        self.fm_carrier = LabeledSlider("Carrier Freq", 50, 800, 220, decimals=0)
+        self.fm_carrier = LabeledSlider("Carrier Freq", 50, 500, 220, decimals=0)
         self.fm_carrier.setToolTip("Base pitch of the FM sound (Hz).\n"
                                    "220 Hz = A3, a good middle ground.")
-        self.fm_carrier.valueChanged.connect(
-            lambda v: self.mixer.get_synth('fm').set_carrier_freq(v))
+        self.fm_carrier.valueChanged.connect(self._on_fm_carrier_changed)
         layout.addWidget(self.fm_carrier)
 
-        self.fm_ratio = LabeledSlider("Mod Ratio", 0.5, 8, 2.0, decimals=1)
+        self.fm_ratio = LabeledSlider("Mod Ratio", 0.5, 5, 2.0, decimals=1)
         self.fm_ratio.setToolTip("Modulator frequency = Carrier × Ratio.\n"
                                  "Integer ratios (1, 2, 3...) = harmonic timbres\n"
                                  "Non-integer ratios = bell-like, metallic sounds")
@@ -1168,7 +1400,8 @@ class SoniFringeWindow(QMainWindow):
         layout.addLayout(fm_car_wave_row)
 
         # Second operator section
-        self.fm_op2_enabled = QCheckBox("Enable Operator 2")
+        self.fm_op2_enabled = MidiCheckBox("Enable Operator 2")
+        self.fm_op2_enabled.setChecked(True)  # Enabled by default - control with amount slider
         self.fm_op2_enabled.setToolTip("Add a second modulator (3-operator FM).\n"
                                        "Op2 modulates Op1, which modulates carrier.\n"
                                        "Creates more complex, evolving timbres.")
@@ -1202,6 +1435,82 @@ class SoniFringeWindow(QMainWindow):
         self.fm_pitch_spacing.toggled.connect(self._on_fm_pitch_spacing_changed)
         layout.addWidget(self.fm_pitch_spacing)
 
+        # Fringe-driven FM modulation controls
+        fringe_label = QLabel("Fringe → FM Depth")
+        fringe_label.setStyleSheet("color: #888; font-size: 10px; margin-top: 4px;")
+        layout.addWidget(fringe_label)
+
+        self.fm_contrast_mod = MidiCheckBox("Contrast → Mod Index")
+        self.fm_contrast_mod.setChecked(True)  # Enabled by default
+        self.fm_contrast_mod.setMidiParamId("fm_contrast_mod")
+        self.fm_contrast_mod.setToolTip("PHYSICAL LINK: Fringe contrast drives modulation.\n"
+                                        "High contrast (clear fringes) = pure tone\n"
+                                        "Low contrast (washed out) = rich harmonics\n"
+                                        "This is the coherence-to-complexity mapping!")
+        self.fm_contrast_mod.toggled.connect(
+            lambda v: self.mixer.get_synth('fm').set_contrast_to_mod(v))
+        layout.addWidget(self.fm_contrast_mod)
+
+        self.fm_contrast_sens = LabeledSlider("Contrast Sensitivity", 0, 2, 1.0, decimals=2)
+        self.fm_contrast_sens.setToolTip("How much fringe contrast affects FM depth.\n"
+                                         "0 = no contrast response\n"
+                                         "1 = normal response\n"
+                                         "2 = exaggerated response")
+        self.fm_contrast_sens.valueChanged.connect(
+            lambda v: self.mixer.get_synth('fm').set_contrast_sensitivity(v))
+        layout.addWidget(self.fm_contrast_sens)
+
+        self.fm_chaos_boost = LabeledSlider("Chaos Boost", 0.5, 4, 1.0, decimals=1)
+        self.fm_chaos_boost.setToolTip("Amplify the chaos signal for more dramatic response.\n"
+                                       "1.0 = normal sensitivity\n"
+                                       "Higher = more dramatic timbral changes\n"
+                                       "(Real fringes often produce subtle chaos values)")
+        self.fm_chaos_boost.valueChanged.connect(
+            lambda v: self.mixer.get_synth('fm').set_chaos_boost(v))
+        layout.addWidget(self.fm_chaos_boost)
+
+        self.fm_spacing_ratio = MidiCheckBox("Spacing → Mod Ratio")
+        self.fm_spacing_ratio.setChecked(False)
+        self.fm_spacing_ratio.setMidiParamId("fm_spacing_ratio")
+        self.fm_spacing_ratio.setToolTip("Fringe spacing affects harmonic content.\n"
+                                         "Narrow fringes = higher mod ratio (brighter)\n"
+                                         "Wide fringes = lower ratio (darker)")
+        self.fm_spacing_ratio.toggled.connect(
+            lambda v: self.mixer.get_synth('fm').set_spacing_to_ratio(v))
+        layout.addWidget(self.fm_spacing_ratio)
+
+        # Scrub-the-pattern timbral mappings (pitch-stable). Section header.
+        fringe_timbre_label = QLabel("Fringe → FM Timbre")
+        fringe_timbre_label.setStyleSheet("color: #888; font-size: 11px; margin-top: 4px;")
+        layout.addWidget(fringe_timbre_label)
+
+        self.fm_peaks_depth = MidiCheckBox("Peaks → Brightness")
+        self.fm_peaks_depth.setMidiParamId("fm_peaks_depth")
+        self.fm_peaks_depth.setToolTip("More fringes crossing the line = brighter/richer FM.\n"
+                                       "Fewer fringes = purer tone. Pitch stays stable.")
+        self.fm_peaks_depth.toggled.connect(
+            lambda v: self.mixer.get_synth('fm').set_peaks_to_depth(v))
+        layout.addWidget(self.fm_peaks_depth)
+
+        self.fm_peaks_op2 = MidiCheckBox("Peaks → Op2 Amount")
+        self.fm_peaks_op2.setMidiParamId("fm_peaks_op2")
+        self.fm_peaks_op2.setToolTip("More fringes = more 2nd-operator complexity/sparkle.\n"
+                                     "Overrides the Op2 Amount slider while enabled.")
+        self.fm_peaks_op2.toggled.connect(
+            lambda v: self.mixer.get_synth('fm').set_peaks_to_op2(v))
+        self.fm_peaks_op2.toggled.connect(self._update_fm_override_enables)
+        layout.addWidget(self.fm_peaks_op2)
+
+        self.fm_spacing_harmonic = MidiCheckBox("Spacing → Harmonic Ratio")
+        self.fm_spacing_harmonic.setMidiParamId("fm_spacing_harmonic")
+        self.fm_spacing_harmonic.setToolTip("Fringe spacing snaps the mod ratio to whole numbers.\n"
+                                            "Rich timbre shifts in clean musical steps as you scrub -\n"
+                                            "no continuous pitch warble. Overrides Mod Ratio while on.")
+        self.fm_spacing_harmonic.toggled.connect(
+            lambda v: self.mixer.get_synth('fm').set_spacing_to_harmonic_ratio(v))
+        self.fm_spacing_harmonic.toggled.connect(self._update_fm_override_enables)
+        layout.addWidget(self.fm_spacing_harmonic)
+
         # Separator
         layout.addSpacing(8)
 
@@ -1220,6 +1529,14 @@ class SoniFringeWindow(QMainWindow):
             lambda v: self.mixer.get_synth('motion').set_intensity(v))
         layout.addWidget(self.motion_intensity)
 
+        self.motion_brightness = LabeledSlider("Brightness", 0, 1, 1, decimals=2)
+        self.motion_brightness.setToolTip("Filter brightness.\n"
+                                          "0 = dark/muffled\n"
+                                          "1 = bright/full")
+        self.motion_brightness.valueChanged.connect(
+            lambda v: self.mixer.get_synth('motion').set_brightness(v))
+        layout.addWidget(self.motion_brightness)
+
         self.motion_threshold = LabeledSlider("Sensitivity", 0.005, 0.1, 0.02, decimals=3)
         self.motion_threshold.setToolTip("Motion detection threshold.\n"
                                          "Lower = more sensitive, triggers on small movements\n"
@@ -1231,8 +1548,7 @@ class SoniFringeWindow(QMainWindow):
         self.motion_pitch = LabeledSlider("Pitch (Hz)", 100, 1500, 880, decimals=0)
         self.motion_pitch.setToolTip("Frequency of the pulse tone (Hz).\n"
                                      "880 Hz = A5, a clear, audible pitch.")
-        self.motion_pitch.valueChanged.connect(
-            lambda v: self.mixer.get_synth('motion').set_pitch(v))
+        self.motion_pitch.valueChanged.connect(self._on_motion_pitch_changed)
         layout.addWidget(self.motion_pitch)
 
         self.motion_decay = LabeledSlider("Decay", 0, 1, 0.5)
@@ -1290,6 +1606,107 @@ class SoniFringeWindow(QMainWindow):
         self.motion_mod_amount.valueChanged.connect(
             lambda v: self.mixer.set_motion_mod_amount(v))
         layout.addWidget(self.motion_mod_amount)
+
+        # === Global Effects ===
+        layout.addSpacing(20)
+        fx_label = QLabel("Global Effects")
+        fx_label.setStyleSheet("font-weight: bold; font-size: 13px; color: #9090d0; margin-top: 10px;")
+        fx_label.setToolTip("Master effects applied to the mixed output.\n"
+                           "Adds space, depth, and movement.")
+        layout.addWidget(fx_label)
+
+        # Chorus
+        chorus_header = QHBoxLayout()
+        self.fx_chorus_enable = MidiCheckBox("Chorus")
+        self.fx_chorus_enable.setChecked(True)
+        self.fx_chorus_enable.setToolTip("Stereo chorus for width and subtle movement.")
+        self.fx_chorus_enable.toggled.connect(
+            lambda v: self.audio_engine.effects.chorus.set_enabled(v))
+        chorus_header.addWidget(self.fx_chorus_enable)
+        chorus_header.addStretch()
+        layout.addLayout(chorus_header)
+
+        self.fx_chorus_mix = LabeledSlider("Mix", 0, 1, 0.3, decimals=2)
+        self.fx_chorus_mix.valueChanged.connect(
+            lambda v: self.audio_engine.effects.chorus.set_mix(v))
+        layout.addWidget(self.fx_chorus_mix)
+
+        chorus_params = QHBoxLayout()
+        self.fx_chorus_rate = LabeledSlider("Rate", 0.1, 3, 0.5, decimals=1)
+        self.fx_chorus_rate.setToolTip("LFO speed (Hz)")
+        self.fx_chorus_rate.valueChanged.connect(
+            lambda v: self.audio_engine.effects.chorus.set_rate(v))
+        chorus_params.addWidget(self.fx_chorus_rate)
+        self.fx_chorus_depth = LabeledSlider("Depth", 0, 1, 0.3, decimals=2)
+        self.fx_chorus_depth.setToolTip("Modulation depth")
+        self.fx_chorus_depth.valueChanged.connect(
+            lambda v: self.audio_engine.effects.chorus.set_depth(v))
+        chorus_params.addWidget(self.fx_chorus_depth)
+        layout.addLayout(chorus_params)
+
+        # Delay
+        delay_header = QHBoxLayout()
+        self.fx_delay_enable = MidiCheckBox("Delay")
+        self.fx_delay_enable.setChecked(True)
+        self.fx_delay_enable.setToolTip("Echo/delay for rhythmic depth.")
+        self.fx_delay_enable.toggled.connect(
+            lambda v: self.audio_engine.effects.delay.set_enabled(v))
+        delay_header.addWidget(self.fx_delay_enable)
+        delay_header.addStretch()
+        layout.addLayout(delay_header)
+
+        self.fx_delay_mix = LabeledSlider("Mix", 0, 1, 0.3, decimals=2)
+        self.fx_delay_mix.valueChanged.connect(
+            lambda v: self.audio_engine.effects.delay.set_mix(v))
+        layout.addWidget(self.fx_delay_mix)
+
+        delay_params = QHBoxLayout()
+        self.fx_delay_time = LabeledSlider("Time", 0.05, 1.0, 0.3, decimals=2)
+        self.fx_delay_time.setToolTip("Delay time in seconds")
+        self.fx_delay_time.valueChanged.connect(
+            lambda v: self.audio_engine.effects.delay.set_time(v))
+        delay_params.addWidget(self.fx_delay_time)
+        self.fx_delay_feedback = LabeledSlider("Feedback", 0, 0.9, 0.4, decimals=2)
+        self.fx_delay_feedback.setToolTip("Repeat feedback amount")
+        self.fx_delay_feedback.valueChanged.connect(
+            lambda v: self.audio_engine.effects.delay.set_feedback(v))
+        delay_params.addWidget(self.fx_delay_feedback)
+        layout.addLayout(delay_params)
+
+        self.fx_delay_damp = LabeledSlider("Damping", 0, 1, 0.3, decimals=2)
+        self.fx_delay_damp.setToolTip("High-frequency damping on repeats\n0 = bright, 1 = dark")
+        self.fx_delay_damp.valueChanged.connect(
+            lambda v: self.audio_engine.effects.delay.set_damping(v))
+        layout.addWidget(self.fx_delay_damp)
+
+        # Reverb
+        reverb_header = QHBoxLayout()
+        self.fx_reverb_enable = MidiCheckBox("Reverb")
+        self.fx_reverb_enable.setChecked(True)
+        self.fx_reverb_enable.setToolTip("Room reverb for space and atmosphere.")
+        self.fx_reverb_enable.toggled.connect(
+            lambda v: self.audio_engine.effects.reverb.set_enabled(v))
+        reverb_header.addWidget(self.fx_reverb_enable)
+        reverb_header.addStretch()
+        layout.addLayout(reverb_header)
+
+        self.fx_reverb_mix = LabeledSlider("Mix", 0, 1, 0.2, decimals=2)
+        self.fx_reverb_mix.valueChanged.connect(
+            lambda v: self.audio_engine.effects.reverb.set_mix(v))
+        layout.addWidget(self.fx_reverb_mix)
+
+        reverb_params = QHBoxLayout()
+        self.fx_reverb_decay = LabeledSlider("Decay", 0, 1, 0.5, decimals=2)
+        self.fx_reverb_decay.setToolTip("Room size / decay time")
+        self.fx_reverb_decay.valueChanged.connect(
+            lambda v: self.audio_engine.effects.reverb.set_decay(v))
+        reverb_params.addWidget(self.fx_reverb_decay)
+        self.fx_reverb_damp = LabeledSlider("Damping", 0, 1, 0.3, decimals=2)
+        self.fx_reverb_damp.setToolTip("High-frequency absorption\n0 = bright, 1 = dark")
+        self.fx_reverb_damp.valueChanged.connect(
+            lambda v: self.audio_engine.effects.reverb.set_damping(v))
+        reverb_params.addWidget(self.fx_reverb_damp)
+        layout.addLayout(reverb_params)
 
         # Add stretch at bottom
         layout.addStretch()
@@ -1369,13 +1786,70 @@ class SoniFringeWindow(QMainWindow):
             device_name = self.audio_device_combo.currentText()
             print(f"Audio output device changed to: {device_name}")
 
+    # === Tuning state helpers ===
+
+    def _capture_tuning_state(self):
+        """Capture global tuning UI state for preset storage."""
+        return {
+            'global_fundamental': self.global_fundamental.value(),
+            'add_sync': self.add_sync_check.isChecked(),
+            # *_sync_oct stores the octave offset directly (-3..3); the old
+            # *_sync_octave key stored a 0..6 combo index (handled on load).
+            'add_sync_oct': int(round(self.add_sync_octave.value())),
+            'add_sync_detune': self.add_sync_detune.value(),
+            'wave_sync': self.wave_sync_check.isChecked(),
+            'wave_sync_oct': int(round(self.wave_sync_octave.value())),
+            'wave_sync_detune': self.wave_sync_detune.value(),
+            'fm_sync': self.fm_sync_check.isChecked(),
+            'fm_sync_oct': int(round(self.fm_sync_octave.value())),
+            'fm_sync_detune': self.fm_sync_detune.value(),
+            'motion_sync': self.motion_sync_check.isChecked(),
+            'motion_sync_oct': int(round(self.motion_sync_octave.value())),
+            'motion_sync_detune': self.motion_sync_detune.value(),
+        }
+
+    def _apply_tuning_state(self, tuning):
+        """Apply global tuning state from a preset."""
+        if not tuning:
+            return
+        if 'global_fundamental' in tuning:
+            self.global_fundamental.setValue(float(tuning['global_fundamental']))
+        if 'add_sync' in tuning:
+            self.add_sync_check.setChecked(bool(tuning['add_sync'] > 0.5 if isinstance(tuning['add_sync'], float) else tuning['add_sync']))
+        self._apply_sync_octave(self.add_sync_octave, tuning, 'add')
+        if 'add_sync_detune' in tuning:
+            self.add_sync_detune.setValue(float(tuning['add_sync_detune']))
+        if 'wave_sync' in tuning:
+            self.wave_sync_check.setChecked(bool(tuning['wave_sync'] > 0.5 if isinstance(tuning['wave_sync'], float) else tuning['wave_sync']))
+        self._apply_sync_octave(self.wave_sync_octave, tuning, 'wave')
+        if 'wave_sync_detune' in tuning:
+            self.wave_sync_detune.setValue(float(tuning['wave_sync_detune']))
+        if 'fm_sync' in tuning:
+            self.fm_sync_check.setChecked(bool(tuning['fm_sync'] > 0.5 if isinstance(tuning['fm_sync'], float) else tuning['fm_sync']))
+        self._apply_sync_octave(self.fm_sync_octave, tuning, 'fm')
+        if 'fm_sync_detune' in tuning:
+            self.fm_sync_detune.setValue(float(tuning['fm_sync_detune']))
+        if 'motion_sync' in tuning:
+            self.motion_sync_check.setChecked(bool(tuning['motion_sync'] > 0.5 if isinstance(tuning['motion_sync'], float) else tuning['motion_sync']))
+        self._apply_sync_octave(self.motion_sync_octave, tuning, 'motion')
+        if 'motion_sync_detune' in tuning:
+            self.motion_sync_detune.setValue(float(tuning['motion_sync_detune']))
+
+    def _apply_sync_octave(self, slider, tuning, prefix):
+        """Restore a sync octave slider, supporting the legacy combo-index format."""
+        if f'{prefix}_sync_oct' in tuning:
+            slider.setValue(int(round(tuning[f'{prefix}_sync_oct'])))
+        elif f'{prefix}_sync_octave' in tuning:
+            # Legacy: stored as a 0..6 combo index where index 3 == octave 0.
+            slider.setValue(int(round(tuning[f'{prefix}_sync_octave'])) - 3)
+
     # === Preset callbacks ===
 
     def _on_preset_clicked(self, index):
         """Handle preset button click."""
         if self._preset_save_mode:
             # Save current state to preset
-            self.preset_manager.save_preset(index, self.mixer)
+            self.preset_manager.save_preset(index, self.mixer, self.audio_engine.effects, self._capture_tuning_state())
             # Auto-disable save mode after saving
             self._preset_save_mode = False
             self.preset_save_mode_btn.setChecked(False)
@@ -1383,10 +1857,12 @@ class SoniFringeWindow(QMainWindow):
         else:
             # Recall preset
             if self.preset_manager.has_preset(index):
-                self.preset_manager.recall_preset(index, self.mixer)
+                self.preset_manager.recall_preset(index, self.mixer, self.audio_engine.effects, self._capture_tuning_state())
                 self._update_preset_buttons()
-                # Update all UI sliders to match the new preset values
-                self._sync_ui_from_mixer()
+                # Update UI only for instant recall (not interpolating)
+                # For interpolating presets, the timer loop handles UI sync
+                if not self.preset_manager.is_interpolating():
+                    self._sync_ui_from_mixer()
 
     def _on_preset_save_mode_toggled(self, checked):
         """Toggle between save and recall mode."""
@@ -1502,13 +1978,17 @@ class SoniFringeWindow(QMainWindow):
         now = time.time()
         if self._last_update_time is not None:
             delta = now - self._last_update_time
-            if self.preset_manager.is_interpolating():
+            was_interpolating = self.preset_manager.is_interpolating()
+            if was_interpolating:
                 self.preset_manager.update_interpolation(self.mixer, delta)
-                # Update UI to reflect interpolated values
-                self._sync_ui_from_mixer()
+                # Update UI to reflect interpolated values (but skip MIDI flood)
+                self._sync_ui_from_mixer(skip_midi_feedback=True)
+                # Send feedback only when interpolation completes
+                if not self.preset_manager.is_interpolating():
+                    self.midi_mapping.send_all_feedback()
         self._last_update_time = now
 
-    def _sync_ui_from_mixer(self):
+    def _sync_ui_from_mixer(self, skip_midi_feedback=False):
         """Sync UI controls with current mixer/synth state."""
         # Block signals during update to prevent feedback loops
         self._block_synth_signals(True)
@@ -1529,15 +2009,18 @@ class SoniFringeWindow(QMainWindow):
             self.add_waveform.setCurrentText(add_synth.waveform)
             self.add_harmonic.setChecked(bool(add_synth.harmonic_mode))
             self.add_fundamental.setValue(add_synth.fundamental)
+            self.add_sub_level.setValue(add_synth._target_sub_level)
+            self.add_sub_octave.setCurrentText(str(add_synth.sub_octave))
             # Intuitive mapping checkboxes
             self.add_pitch_spacing.setChecked(add_synth.pitch_follows_spacing)
             self.add_contrast_brightness.setChecked(add_synth.contrast_to_brightness)
+            self.add_spacing_timbre.setChecked(add_synth.spacing_to_brightness)
             # Pitch range sliders
             self.add_pitch_min.setValue(add_synth._pitch_min)
             self.add_pitch_max.setValue(add_synth._pitch_max)
             # Update UI state based on checkboxes
             self._on_pitch_spacing_changed(add_synth.pitch_follows_spacing)
-            self._on_contrast_brightness_changed(add_synth.contrast_to_brightness)
+            self._update_add_brightness_enabled()
 
             # Update waveform synth sliders (use target values for smoothed params)
             wave_synth = self.mixer.get_synth('waveform')
@@ -1546,6 +2029,9 @@ class SoniFringeWindow(QMainWindow):
             self.wave_smoothing.setValue(wave_synth.smoothing)
             self.wave_cycles.setValue(wave_synth._target_harmonics)
             self.wave_morph_rate.setValue(wave_synth.morph_rate)
+            self.wave_sub_level.setValue(wave_synth._target_sub_level)
+            self.wave_spread.setValue(wave_synth._target_spread)
+            self.wave_fold.setValue(wave_synth._target_fold_amount)
 
             # Update FM synth sliders (use target values for smoothed params)
             fm_synth = self.mixer.get_synth('fm')
@@ -1557,9 +2043,21 @@ class SoniFringeWindow(QMainWindow):
             self.fm_op2_enabled.setChecked(fm_synth.op2_enabled)
             self.fm_op2_ratio.setValue(fm_synth._target_op2_ratio)
             self.fm_op2_amount.setValue(fm_synth._target_op2_amount)
+            self.fm_carrier.setValue(fm_synth.target_carrier_freq)
+            # Reverse-map chaos_smoothing (0.01-0.5) back to slider range (0-1)
+            self.fm_chaos.setValue((fm_synth.chaos_smoothing - 0.01) / 0.49)
             # Intuitive mapping checkbox
             self.fm_pitch_spacing.setChecked(fm_synth.pitch_follows_spacing)
             self._on_fm_pitch_spacing_changed(fm_synth.pitch_follows_spacing)
+            # Fringe-driven FM controls
+            self.fm_contrast_mod.setChecked(fm_synth.contrast_to_mod)
+            self.fm_contrast_sens.setValue(fm_synth.contrast_sensitivity)
+            self.fm_chaos_boost.setValue(fm_synth.chaos_boost)
+            self.fm_spacing_ratio.setChecked(fm_synth.spacing_to_ratio)
+            self.fm_peaks_depth.setChecked(fm_synth.peaks_to_depth)
+            self.fm_peaks_op2.setChecked(fm_synth.peaks_to_op2)
+            self.fm_spacing_harmonic.setChecked(fm_synth.spacing_to_harmonic_ratio)
+            self._update_fm_override_enables()
 
             # Update motion synth sliders (use target values for smoothed params)
             motion_synth = self.mixer.get_synth('motion')
@@ -1570,8 +2068,38 @@ class SoniFringeWindow(QMainWindow):
             self.motion_waveform.setCurrentText(motion_synth.waveform)
             self.motion_noise.setCurrentText(motion_synth.noise_type)
             self.motion_mod_amount.setValue(self.mixer.motion_mod_amount)
+            self.motion_decay.setValue(motion_synth.pulse_decay)
+            self.motion_brightness.setValue(motion_synth._target_brightness)
+
+            # Update effects UI
+            effects = self.audio_engine.effects
+            self.fx_chorus_enable.setChecked(effects.chorus.enabled)
+            self.fx_chorus_mix.setValue(effects.chorus._target_mix)
+            self.fx_chorus_rate.setValue(effects.chorus._target_rate)
+            self.fx_chorus_depth.setValue(effects.chorus._target_depth)
+            self.fx_delay_enable.setChecked(effects.delay.enabled)
+            self.fx_delay_mix.setValue(effects.delay._target_mix)
+            self.fx_delay_time.setValue(effects.delay._target_time)
+            self.fx_delay_feedback.setValue(effects.delay._target_feedback)
+            self.fx_delay_damp.setValue(effects.delay.damping)
+            self.fx_reverb_enable.setChecked(effects.reverb.enabled)
+            self.fx_reverb_mix.setValue(effects.reverb._target_mix)
+            self.fx_reverb_decay.setValue(effects.reverb._target_decay)
+            self.fx_reverb_damp.setValue(effects.reverb.damping)
+
+            # Update global tuning controls from last applied preset state
+            last_state = self.preset_manager._last_applied_state
+            if last_state and 'tuning' in last_state:
+                self._apply_tuning_state(last_state['tuning'])
         finally:
             self._block_synth_signals(False)
+
+        # Apply global tuning to synths (sync checkboxes were just restored, need to apply them)
+        self._apply_tuning_sync()
+
+        # Send MIDI feedback to update controller LEDs/rings
+        if not skip_midi_feedback:
+            self.midi_mapping.send_all_feedback()
 
     def _block_synth_signals(self, block):
         """Block or unblock signals from synth parameter widgets."""
@@ -1580,19 +2108,40 @@ class SoniFringeWindow(QMainWindow):
             self.add_freq_min, self.add_freq_max, self.add_brightness,
             self.add_tilt, self.add_smoothing, self.add_spread,
             self.add_waveform, self.add_harmonic, self.add_fundamental,
+            self.add_sub_level, self.add_sub_octave,
             self.add_pitch_spacing, self.add_contrast_brightness,
+            self.add_spacing_timbre,
             self.add_pitch_min, self.add_pitch_max,
             # Waveform
             self.wave_octave, self.wave_brightness, self.wave_smoothing,
             self.wave_cycles, self.wave_morph_rate,
+            self.wave_sub_level, self.wave_spread, self.wave_fold,
             # FM
-            self.fm_ratio, self.fm_depth, self.fm_feedback,
+            self.fm_carrier, self.fm_ratio, self.fm_depth, self.fm_feedback,
+            self.fm_chaos,
             self.fm_mod_waveform, self.fm_carrier_waveform, self.fm_op2_enabled,
             self.fm_op2_ratio, self.fm_op2_amount, self.fm_pitch_spacing,
+            self.fm_contrast_mod, self.fm_contrast_sens, self.fm_chaos_boost,
+            self.fm_spacing_ratio, self.fm_peaks_depth, self.fm_peaks_op2,
+            self.fm_spacing_harmonic,
             # Motion
             self.motion_intensity, self.motion_threshold, self.motion_pitch,
-            self.motion_attack, self.motion_waveform, self.motion_noise,
+            self.motion_attack, self.motion_decay, self.motion_brightness,
+            self.motion_waveform, self.motion_noise,
             self.motion_mod_amount,
+            # Effects
+            self.fx_chorus_enable, self.fx_chorus_mix, self.fx_chorus_rate,
+            self.fx_chorus_depth,
+            self.fx_delay_enable, self.fx_delay_mix, self.fx_delay_time,
+            self.fx_delay_feedback, self.fx_delay_damp,
+            self.fx_reverb_enable, self.fx_reverb_mix, self.fx_reverb_decay,
+            self.fx_reverb_damp,
+            # Global tuning
+            self.global_fundamental,
+            self.add_sync_check, self.add_sync_octave, self.add_sync_detune,
+            self.wave_sync_check, self.wave_sync_octave, self.wave_sync_detune,
+            self.fm_sync_check, self.fm_sync_octave, self.fm_sync_detune,
+            self.motion_sync_check, self.motion_sync_octave, self.motion_sync_detune,
         ]
         for widget in widgets:
             widget.blockSignals(block)
@@ -1668,6 +2217,15 @@ class SoniFringeWindow(QMainWindow):
         master_level = self.mixer.get_master_peak()
         self.mixer_widget.update_meters(channel_levels, master_level)
 
+        # Update audio visualizer with synth levels
+        self.audio_visualizer.update_synth_levels(channel_levels)
+
+        # Update oscilloscope with recent audio samples
+        if hasattr(self.audio_engine, 'get_recent_samples'):
+            samples = self.audio_engine.get_recent_samples()
+            if samples is not None:
+                self.audio_visualizer.update_waveform(samples)
+
         # Update audio stats
         stats = self.audio_engine.get_audio_stats()
         cpu_pct = stats['cpu_load'] * 100
@@ -1702,8 +2260,8 @@ class SoniFringeWindow(QMainWindow):
         self.generator.pattern_type = types[index]
 
     def _on_line_position_changed(self, value):
-        """Handle line position change."""
-        self.pattern_display.set_line_position(value)
+        """Handle line position change. Inverted so fader up = line up."""
+        self._line_pos_target = 1.0 - value
 
     def _toggle_animation(self, checked):
         """Toggle phase animation."""
@@ -1738,9 +2296,6 @@ class SoniFringeWindow(QMainWindow):
             self.phase_slider.setValue(self.generator.phase)
             self.phase_slider.slider.blockSignals(False)
 
-        # Generate simulator pattern
-        sim_pattern = self.generator.generate()
-
         # Get camera pattern if available
         cam_pattern = None
         if self.camera.is_running():
@@ -1753,31 +2308,59 @@ class SoniFringeWindow(QMainWindow):
             else:
                 self.camera_status.setStyleSheet("color: #7a7;")  # Green for working
 
-        # Blend sources based on blend slider
-        if cam_pattern is not None and self.source_blend > 0:
-            # Resize camera to match simulator resolution if needed
-            if cam_pattern.shape != sim_pattern.shape:
-                cam_pattern = cv2.resize(cam_pattern,
-                                        (sim_pattern.shape[1], sim_pattern.shape[0]),
-                                        interpolation=cv2.INTER_LINEAR)
-
-            # Blend: output = sim * (1-blend) + cam * blend
-            blend = self.source_blend
-            pattern = (sim_pattern.astype(float) * (1 - blend) +
-                      cam_pattern.astype(float) * blend).astype(np.uint8)
+        # Skip simulator when fully crossfaded to camera (performance optimization)
+        sim_pattern = None
+        if self.source_blend >= 1.0 and cam_pattern is not None:
+            pattern = cam_pattern
         else:
-            pattern = sim_pattern
+            # Generate simulator pattern
+            sim_pattern = self.generator.generate()
+
+            # Blend sources based on blend slider
+            if cam_pattern is not None and self.source_blend > 0:
+                # Resize camera to match simulator resolution if needed
+                if cam_pattern.shape != sim_pattern.shape:
+                    cam_pattern = cv2.resize(cam_pattern,
+                                            (sim_pattern.shape[1], sim_pattern.shape[0]),
+                                            interpolation=cv2.INTER_LINEAR)
+
+                # Blend: output = sim * (1-blend) + cam * blend
+                blend = self.source_blend
+                pattern = (sim_pattern.astype(float) * (1 - blend) +
+                          cam_pattern.astype(float) * blend).astype(np.uint8)
+            else:
+                pattern = sim_pattern
 
         # Update pattern display
         self.pattern_display.update_pattern(pattern)
 
-        # Extract and display line
-        line_pos = self.line_pos_slider.value()
+        # Smooth line position toward target (~60fps, smooth factor gives ~100ms glide)
+        self._line_pos_current += (self._line_pos_target - self._line_pos_current) * 0.15
+        line_pos = self._line_pos_current
+        self.pattern_display.set_line_position(line_pos)
         line = self.generator.get_line(pattern, line_pos)
         self.line_display.update_line(line)
 
-        # Perform FFT analysis
-        fft_result = self.analyzer.analyze(line)
+        # Build a pre-tonal contrast line so measured contrast reflects TRUE optical
+        # fringe visibility (the camera's auto-contrast/CLAHE otherwise pins it ~100%).
+        contrast_line = None
+        if cam_pattern is not None and self.source_blend > 0:
+            cam_raw = self.camera.get_frame_pretonal()
+            if cam_raw is not None:
+                if cam_raw.shape != pattern.shape:
+                    cam_raw = cv2.resize(cam_raw, (pattern.shape[1], pattern.shape[0]),
+                                         interpolation=cv2.INTER_LINEAR)
+                cam_raw_line = self.generator.get_line(cam_raw, line_pos)
+                if self.source_blend >= 1.0 or sim_pattern is None:
+                    contrast_line = cam_raw_line
+                else:
+                    sim_line = self.generator.get_line(sim_pattern, line_pos)
+                    b = self.source_blend
+                    contrast_line = (sim_line.astype(float) * (1 - b) +
+                                     cam_raw_line.astype(float) * b)
+
+        # Perform FFT analysis (contrast from the pre-tonal line when available)
+        fft_result = self.analyzer.analyze(line, contrast_line=contrast_line)
 
         # Update FFT display
         self.fft_display.update_spectrum(fft_result['magnitudes'])
@@ -1795,6 +2378,20 @@ class SoniFringeWindow(QMainWindow):
         )
         self.contrast_label.setText(
             f"Contrast: {fft_result['contrast']:.2f}"
+        )
+
+        # Update pattern display with fringe peaks and contrast (for overlay)
+        self.pattern_display.set_fringe_peaks(fft_result.get('fringe_peaks'))
+        self.pattern_display.set_contrast(fft_result.get('contrast', 0.5))
+
+        # Update analysis terminal
+        num_peaks = len(fft_result.get('fringe_peaks', []))
+        self.analysis_terminal.update_metrics(
+            spacing=fft_result['fringe_spacing'],
+            contrast=fft_result['contrast'],
+            centroid=fft_result['spectral_centroid'],
+            num_peaks=num_peaks,
+            visibility=fft_result.get('fringe_visibility', 0.0)
         )
 
         # Calculate motion
@@ -1848,39 +2445,84 @@ class SoniFringeWindow(QMainWindow):
         self.noise_slider.setValue(0.4)
         self.beam_width_slider.setValue(1.2)
 
+    def _apply_direct_mode(self):
+        """Configure a 'stable drone' honest-sonification routing for performance.
+
+        Pitch stays put (no seasick wander); the fringes drive TIMBRE instead:
+        spacing -> brightness/harmonic richness, contrast -> loudness. The fringe
+        gate keeps the sound contingent on a real interference pattern existing.
+        """
+        add_synth = self.mixer.get_synth('additive')
+        fm_synth = self.mixer.get_synth('fm')
+
+        # Stable pitch: make sure nothing is driving pitch from the (noisy) spacing.
+        add_synth.set_pitch_follows_spacing(False)
+        fm_synth.set_pitch_follows_spacing(False)
+
+        # Spacing -> timbre (pitch-stable): narrow fringes = bright, wide = dark.
+        # Spacing owns brightness, so leave contrast free for loudness in the engine.
+        add_synth.set_spacing_to_brightness(True)
+        add_synth.set_contrast_to_brightness(False)
+        # NB: FM spacing->mod-ratio intentionally left untouched here. It moves the
+        # harmonic spectrum and can read as a pitch warble, so Direct Mode no longer
+        # forces it on (leave it to taste in the FM panel).
+
+        # Foreground the direct engines; pull FM/motion back (raise their faders
+        # again for extra colour). Levels sync to the mixer faders below.
+        self.mixer.set_level('additive', 0.7)
+        self.mixer.set_level('waveform', 0.5)
+        self.mixer.set_level('fm', 0.0)
+        self.mixer.set_level('motion', 0.0)
+
+        # Arm the fringe-presence gate and proportional loudness.
+        self.audio_engine.set_fringe_gate_enabled(True)
+        self.audio_engine.set_confidence_to_level(True)
+
+        # Reflect all of this in the UI (faders + intuitive-mapping checkboxes).
+        self._sync_ui_from_mixer()
+
     # ─────────────────────────────────────────────────────────────────
     # Global Tuning Methods
     # ─────────────────────────────────────────────────────────────────
 
     def _on_add_freq_changed(self, value):
-        """Handle additive frequency slider change - auto-disable sync."""
-        # Apply the frequency range
-        self.mixer.get_synth('additive').set_frequency_range(
-            self.add_freq_min.value(), self.add_freq_max.value())
-        # Auto-disable sync if enabled (user is manually overriding)
-        if self.add_sync_check.isChecked():
-            self.add_sync_check.blockSignals(True)
-            self.add_sync_check.setChecked(False)
-            self.add_sync_check.blockSignals(False)
-            # Also disable harmonic mode
-            self.mixer.get_synth('additive').set_harmonic_mode(False)
-            self.add_harmonic.blockSignals(True)
-            self.add_harmonic.setChecked(False)
-            self.add_harmonic.blockSignals(False)
+        """Handle additive frequency slider change."""
+        # Only apply if not synced to global fundamental
+        if not self.add_sync_check.isChecked():
+            self.mixer.get_synth('additive').set_frequency_range(
+                self.add_freq_min.value(), self.add_freq_max.value())
+
+    def _on_fm_carrier_changed(self, value):
+        """Handle FM carrier frequency slider change."""
+        # Only apply if not synced to global fundamental
+        if not self.fm_sync_check.isChecked():
+            self.mixer.get_synth('fm').set_carrier_freq(value)
+
+    def _on_motion_pitch_changed(self, value):
+        """Handle motion pitch slider change."""
+        # Only apply if not synced to global fundamental
+        if not self.motion_sync_check.isChecked():
+            self.mixer.get_synth('motion').set_pitch(value)
+
+    def _on_add_fundamental_changed(self, value):
+        """Handle additive fundamental slider change."""
+        # Only apply if not synced to global fundamental
+        if not self.add_sync_check.isChecked():
+            self.mixer.get_synth('additive').set_fundamental(value)
 
     def _on_add_harmonic_changed(self, checked):
-        """Handle harmonic mode checkbox change - auto-disable sync if unchecked."""
-        self.mixer.get_synth('additive').set_harmonic_mode(checked, self.add_fundamental.value())
-        # If user manually unchecks harmonic mode, also disable sync
-        if not checked and self.add_sync_check.isChecked():
-            self.add_sync_check.blockSignals(True)
-            self.add_sync_check.setChecked(False)
-            self.add_sync_check.blockSignals(False)
+        """Handle harmonic mode checkbox change."""
+        # Only apply if not synced (sync controls harmonic mode)
+        if not self.add_sync_check.isChecked():
+            self.mixer.get_synth('additive').set_harmonic_mode(checked, self.add_fundamental.value())
         # Harmonic mode bypasses min/max freq range - grey them out
         # But only if pitch-follows-spacing isn't already controlling them
-        if not self.add_pitch_spacing.isChecked():
+        # And only if not synced (sync also controls this)
+        if not self.add_pitch_spacing.isChecked() and not self.add_sync_check.isChecked():
             self.add_freq_min.setEnabled(not checked)
             self.add_freq_max.setEnabled(not checked)
+            # Fundamental is used in harmonic mode, enable it
+            self.add_fundamental.setEnabled(True)
 
     def _on_pitch_spacing_changed(self, checked):
         """Handle additive pitch-follows-spacing toggle."""
@@ -1903,9 +2545,10 @@ class SoniFringeWindow(QMainWindow):
             self.add_harmonic.setChecked(True)
             self.add_harmonic.blockSignals(False)
             self.add_harmonic.setEnabled(False)
-            # Also disable min/max freq sliders (pitch is controlled by spacing)
+            # Also disable min/max freq sliders and fundamental (pitch is controlled by spacing)
             self.add_freq_min.setEnabled(False)
             self.add_freq_max.setEnabled(False)
+            self.add_fundamental.setEnabled(False)
             # Enable pitch range controls for spacing mode
             self.add_pitch_range_label.setStyleSheet("color: #aaa; font-size: 11px;")
             self.add_pitch_min.setEnabled(True)
@@ -1917,14 +2560,14 @@ class SoniFringeWindow(QMainWindow):
             self.add_sync_detune_label.setStyleSheet("")
             self.add_sync_octave.setEnabled(True)
             self.add_sync_detune.setEnabled(True)
-            # Re-enable harmonic mode checkbox (unchecked since spacing->pitch disabled it)
-            self.add_harmonic.blockSignals(True)
-            self.add_harmonic.setChecked(False)
-            self.add_harmonic.blockSignals(False)
+            # Re-enable harmonic mode checkbox (keep current state - don't force unchecked)
             self.add_harmonic.setEnabled(True)
-            # Re-enable freq controls (harmonic mode is now off)
-            self.add_freq_min.setEnabled(True)
-            self.add_freq_max.setEnabled(True)
+            # Re-enable freq controls based on current harmonic mode state
+            harmonic_on = self.add_harmonic.isChecked()
+            self.add_freq_min.setEnabled(not harmonic_on)
+            self.add_freq_max.setEnabled(not harmonic_on)
+            # Enable fundamental (used by harmonic mode)
+            self.add_fundamental.setEnabled(True)
             # Disable pitch range controls (not in spacing mode)
             self.add_pitch_range_label.setStyleSheet("color: #555; font-size: 11px;")
             self.add_pitch_min.setEnabled(False)
@@ -1932,11 +2575,24 @@ class SoniFringeWindow(QMainWindow):
 
     def _on_contrast_brightness_changed(self, checked):
         """Handle additive contrast-to-brightness toggle."""
-        if checked:
-            # Disable manual brightness control (Qt greys it out automatically)
-            self.add_brightness.setEnabled(False)
-        else:
-            self.add_brightness.setEnabled(True)
+        self._update_add_brightness_enabled()
+
+    def _on_spacing_timbre_changed(self, checked):
+        """Handle additive spacing-to-brightness (timbre) toggle."""
+        self._update_add_brightness_enabled()
+
+    def _update_add_brightness_enabled(self):
+        """Manual brightness is disabled while anything is driving it automatically."""
+        auto = (self.add_contrast_brightness.isChecked()
+                or self.add_spacing_timbre.isChecked())
+        self.add_brightness.setEnabled(not auto)
+
+    def _update_fm_override_enables(self, *_):
+        """Grey out FM sliders that are currently being driven by a fringe mapping."""
+        # Spacing -> Harmonic Ratio drives the Mod Ratio slider.
+        self.fm_ratio.setEnabled(not self.fm_spacing_harmonic.isChecked())
+        # Peaks -> Op2 Amount drives the Op2 Amount slider.
+        self.fm_op2_amount.setEnabled(not self.fm_peaks_op2.isChecked())
 
     def _on_fm_pitch_spacing_changed(self, checked):
         """Handle FM pitch-follows-spacing toggle."""
@@ -1983,44 +2639,61 @@ class SoniFringeWindow(QMainWindow):
         # Additive synth
         add_synth = self.mixer.get_synth('additive')
         if self.add_sync_check.isChecked():
-            octave = self.add_sync_octave.currentIndex() - 3  # Convert 0-6 to -3 to +3
+            octave = int(round(self.add_sync_octave.value()))
             cents = self.add_sync_detune.value()
             detuned_fundamental = detune_freq(fundamental, cents)
             add_synth.sync_to_fundamental(detuned_fundamental, octave)
-            # Update UI to reflect harmonic mode is now on
+            # Update UI to reflect harmonic mode is now on and grey out conflicting controls
             self.add_harmonic.blockSignals(True)
             self.add_harmonic.setChecked(True)
             self.add_harmonic.blockSignals(False)
+            self.add_harmonic.setEnabled(False)
+            self.add_freq_min.setEnabled(False)
+            self.add_freq_max.setEnabled(False)
+            self.add_fundamental.setEnabled(False)
         else:
-            add_synth.unsync()
+            # Don't call unsync() here - it would disable harmonic mode
+            # Just re-enable controls (unless pitch-follows-spacing is on)
+            if not self.add_pitch_spacing.isChecked():
+                self.add_harmonic.setEnabled(True)
+                self.add_freq_min.setEnabled(not self.add_harmonic.isChecked())
+                self.add_freq_max.setEnabled(not self.add_harmonic.isChecked())
+                self.add_fundamental.setEnabled(True)
 
         # Waveform synth
         wave_synth = self.mixer.get_synth('waveform')
         if self.wave_sync_check.isChecked():
-            octave = self.wave_sync_octave.currentIndex() - 3
+            octave = int(round(self.wave_sync_octave.value()))
             cents = self.wave_sync_detune.value()
             detuned_fundamental = detune_freq(fundamental, cents)
             wave_synth.sync_to_fundamental(detuned_fundamental, octave)
-        else:
-            wave_synth.unsync()
+        # No else needed - don't interfere with manual frequency settings
 
         # FM synth
         fm_synth = self.mixer.get_synth('fm')
         if self.fm_sync_check.isChecked():
-            octave = self.fm_sync_octave.currentIndex() - 3
+            octave = int(round(self.fm_sync_octave.value()))
             cents = self.fm_sync_detune.value()
             detuned_fundamental = detune_freq(fundamental, cents)
             fm_synth.sync_to_fundamental(detuned_fundamental, octave)
+            # Grey out carrier freq slider when synced
+            self.fm_carrier.setEnabled(False)
         else:
-            fm_synth.unsync()
+            # Re-enable carrier freq slider (unless pitch-follows-spacing is on)
+            if not self.fm_pitch_spacing.isChecked():
+                self.fm_carrier.setEnabled(True)
 
         # Motion synth
         motion_synth = self.mixer.get_synth('motion')
         if self.motion_sync_check.isChecked():
-            octave = self.motion_sync_octave.currentIndex() - 3
+            octave = int(round(self.motion_sync_octave.value()))
             cents = self.motion_sync_detune.value()
             detuned_fundamental = detune_freq(fundamental, cents)
             motion_synth.sync_to_fundamental(detuned_fundamental, octave)
+            # Grey out pitch control when synced
+            self.motion_pitch.setEnabled(False)
+        else:
+            self.motion_pitch.setEnabled(True)
 
     # ─────────────────────────────────────────────────────────────────
     # Application Icon
@@ -2049,6 +2722,9 @@ class SoniFringeWindow(QMainWindow):
                 color: #aaa;
                 font-family: monospace;
                 font-size: 11px;
+                padding: 0px;
+                margin: 0px;
+                max-height: 20px;
             }
             QStatusBar::item {
                 border: none;
@@ -2135,10 +2811,15 @@ class SoniFringeWindow(QMainWindow):
             self.status_video_fps.setStyleSheet("color: #4a4;")
 
         # Source indicator
-        if self.source_blend < 0.5:
+        if self.source_blend >= 1.0 and self.camera.is_running():
+            self.status_source.setText("Source: Camera (sim off)")
+            self.status_source.setStyleSheet("color: #4a4;")  # Green - optimized
+        elif self.source_blend < 0.5:
             self.status_source.setText("Source: Simulator")
+            self.status_source.setStyleSheet("")
         else:
             self.status_source.setText("Source: Camera")
+            self.status_source.setStyleSheet("")
 
     # ─────────────────────────────────────────────────────────────────
     # MIDI Methods
@@ -2196,6 +2877,12 @@ class SoniFringeWindow(QMainWindow):
 
             # Analysis
             'line_pos': self.line_pos_slider,
+            'peak_threshold': self.peak_threshold_slider,
+
+            # Fringe gate envelope
+            'gate_attack': self.gate_attack_slider,
+            'gate_release': self.gate_release_slider,
+            'gate_sensitivity': self.gate_sensitivity_slider,
 
             # Additive synth
             'add_freq_min': self.add_freq_min,
@@ -2209,6 +2896,7 @@ class SoniFringeWindow(QMainWindow):
             'add_contrast_brightness': self.add_contrast_brightness,
             'add_pitch_min': self.add_pitch_min,
             'add_pitch_max': self.add_pitch_max,
+            'add_sub_level': self.add_sub_level,
 
             # Waveform synth
             'wave_octave': self.wave_octave,
@@ -2216,6 +2904,9 @@ class SoniFringeWindow(QMainWindow):
             'wave_smoothing': self.wave_smoothing,
             'wave_cycles': self.wave_cycles,
             'wave_morph_rate': self.wave_morph_rate,
+            'wave_sub_level': self.wave_sub_level,
+            'wave_spread': self.wave_spread,
+            'wave_fold': self.wave_fold,
 
             # FM synth
             'fm_carrier': self.fm_carrier,
@@ -2226,6 +2917,13 @@ class SoniFringeWindow(QMainWindow):
             'fm_op2_ratio': self.fm_op2_ratio,
             'fm_op2_amount': self.fm_op2_amount,
             'fm_pitch_spacing': self.fm_pitch_spacing,
+            'fm_contrast_mod': self.fm_contrast_mod,
+            'fm_contrast_sens': self.fm_contrast_sens,
+            'fm_chaos_boost': self.fm_chaos_boost,
+            'fm_spacing_ratio': self.fm_spacing_ratio,
+            'fm_peaks_depth': self.fm_peaks_depth,
+            'fm_peaks_op2': self.fm_peaks_op2,
+            'fm_spacing_harmonic': self.fm_spacing_harmonic,
 
             # Motion synth
             'motion_intensity': self.motion_intensity,
@@ -2234,14 +2932,56 @@ class SoniFringeWindow(QMainWindow):
             'motion_decay': self.motion_decay,
             'motion_attack': self.motion_attack,
             'motion_mod_amount': self.motion_mod_amount,
+            'motion_brightness': self.motion_brightness,
 
             # Global tuning
             'global_fundamental': self.global_fundamental,
+            'add_sync_octave': self.add_sync_octave,
+            'wave_sync_octave': self.wave_sync_octave,
+            'fm_sync_octave': self.fm_sync_octave,
+            'motion_sync_octave': self.motion_sync_octave,
             'add_sync_detune': self.add_sync_detune,
             'wave_sync_detune': self.wave_sync_detune,
             'fm_sync_detune': self.fm_sync_detune,
             'motion_sync_detune': self.motion_sync_detune,
+
+            # Sync checkboxes
+            'add_sync_check': self.add_sync_check,
+            'wave_sync_check': self.wave_sync_check,
+            'fm_sync_check': self.fm_sync_check,
+            'motion_sync_check': self.motion_sync_check,
+
+            # Mode checkboxes
+            'add_harmonic': self.add_harmonic,
+            'fm_op2_enabled': self.fm_op2_enabled,
+
+            # Global effects
+            'fx_chorus_enable': self.fx_chorus_enable,
+            'fx_chorus_mix': self.fx_chorus_mix,
+            'fx_chorus_rate': self.fx_chorus_rate,
+            'fx_chorus_depth': self.fx_chorus_depth,
+            'fx_delay_enable': self.fx_delay_enable,
+            'fx_delay_mix': self.fx_delay_mix,
+            'fx_delay_time': self.fx_delay_time,
+            'fx_delay_feedback': self.fx_delay_feedback,
+            'fx_delay_damp': self.fx_delay_damp,
+            'fx_reverb_enable': self.fx_reverb_enable,
+            'fx_reverb_mix': self.fx_reverb_mix,
+            'fx_reverb_decay': self.fx_reverb_decay,
+            'fx_reverb_damp': self.fx_reverb_damp,
+
+            # Performance macros
+            'macro_complexity': self.macro_complexity,
+            'macro_texture': self.macro_texture,
+            'macro_harshness': self.macro_harshness,
         }
+
+        # Add mixer widgets
+        widgets.update(self.mixer_widget.get_midi_widgets())
+
+        # Add preset buttons
+        for i, btn in enumerate(self.preset_buttons):
+            widgets[f'preset_{i + 1}'] = btn
 
         for param_id, widget in widgets.items():
             # Set param ID on widget
@@ -2256,6 +2996,10 @@ class SoniFringeWindow(QMainWindow):
                 widget.midiMappingRequested.connect(self.midi_learn.select_parameter)
             if hasattr(widget, 'midiMappingCleared'):
                 widget.midiMappingCleared.connect(self.midi_learn.clear_mapping)
+
+            # Connect feedback signal for MIDI output
+            if hasattr(widget, 'feedbackNeeded'):
+                widget.feedbackNeeded.connect(self.midi_mapping.send_feedback_from_widget)
 
     def _scan_midi_ports(self):
         """Scan for available MIDI input ports."""
@@ -2285,6 +3029,10 @@ class SoniFringeWindow(QMainWindow):
                     self.midi_status.setText(f"Connected: {port_name}")
                     self.midi_status.setProperty("connected", True)
                     self.midi_mapping.set_last_port(port_name)
+                    # Open matching output port for feedback
+                    self._open_midi_output(port_name)
+                    # Send initial feedback to sync controller state
+                    self.midi_mapping.send_all_feedback()
                 else:
                     self.midi_status.setText(f"Error: {self.midi_input.last_error}")
                     self.midi_connect_btn.setChecked(False)
@@ -2292,12 +3040,58 @@ class SoniFringeWindow(QMainWindow):
                 self.midi_connect_btn.setChecked(False)
         else:
             self.midi_input.stop()
+            self.midi_output.close()
             self.midi_status.setText("Disconnected")
             self.midi_status.setProperty("connected", False)
 
         # Refresh status label style
         self.midi_status.style().unpolish(self.midi_status)
         self.midi_status.style().polish(self.midi_status)
+
+    @staticmethod
+    def _midi_port_device_name(port_name: str) -> str:
+        """Extract device identity from a MIDI port name by stripping direction suffixes.
+
+        e.g. 'LCXL3 1 MIDI Out' -> 'lcxl3 1'
+             'LCXL3 1 DAW In'  -> 'lcxl3 1'
+             'Launch Control XL:Launch Control XL MIDI 1' -> 'launch control xl'
+        """
+        import re
+        name = port_name.lower().strip()
+        # Strip colon-separated backend suffix (e.g. "Device:Device MIDI 1")
+        name = name.split(':')[0].strip()
+        # Strip common directional suffixes
+        name = re.sub(r'\s+(midi\s+)?(in|out|input|output|to din out\s*\d*)$', '', name).strip()
+        # Strip trailing port number
+        name = re.sub(r'\s+\d+$', '', name).strip()
+        return name
+
+    def _open_midi_output(self, input_port_name: str):
+        """Try to open a matching MIDI output port for feedback."""
+        output_ports = MidiOutputPort.list_ports()
+        if not output_ports:
+            print("MIDI output: no output ports available")
+            return
+        print(f"MIDI output: looking for match to input '{input_port_name}'")
+        print(f"MIDI output: available output ports: {output_ports}")
+
+        # Try exact match first
+        for out_port in output_ports:
+            if out_port == input_port_name:
+                if self.midi_output.open(out_port):
+                    return
+
+        # Match by device name (strip directional suffixes like MIDI In/Out)
+        input_device = self._midi_port_device_name(input_port_name)
+        print(f"MIDI output: input device name = '{input_device}'")
+        for out_port in output_ports:
+            out_device = self._midi_port_device_name(out_port)
+            print(f"MIDI output:   comparing '{out_device}' (from '{out_port}')")
+            if input_device and out_device and input_device == out_device:
+                if self.midi_output.open(out_port):
+                    return
+
+        print("MIDI output: no matching output port found")
 
     def _toggle_midi_learn(self, checked):
         """Toggle MIDI learn mode."""
@@ -2345,6 +3139,17 @@ class SoniFringeWindow(QMainWindow):
 
     def _process_midi(self):
         """Process pending MIDI messages (called from timer)."""
+        # Detect disconnection and update UI
+        if self.midi_connect_btn.isChecked() and not self.midi_input.is_connected():
+            # Connection was lost - update UI to reflect this
+            self.midi_connect_btn.setChecked(False)
+            self.midi_status.setText(self.midi_input.status)
+            self.midi_status.setProperty("connected", False)
+            self.midi_status.style().unpolish(self.midi_status)
+            self.midi_status.style().polish(self.midi_status)
+            self.midi_output.close()
+            return
+
         if not self.midi_input.is_connected():
             return
 
@@ -2356,7 +3161,106 @@ class SoniFringeWindow(QMainWindow):
                     continue  # CC was captured for learning
 
             # Apply CC to mapped parameters
-            self.midi_mapping.process_cc(msg['cc'], msg['value'], msg['channel'])
+            affected = self.midi_mapping.process_cc(msg['cc'], msg['value'], msg['channel'])
+            if affected:
+                self._show_midi_activity(affected)
+
+    # Section label for a parameter id, derived from its prefix.
+    _MIDI_SECTION_PREFIXES = (
+        ('add_', 'Additive'), ('wave_', 'Waveform'), ('fm_', 'FM'),
+        ('motion_', 'Motion'), ('fx_', 'FX'), ('macro_', 'Macro'),
+        ('cam_', 'Camera'), ('roi_', 'Camera'), ('global_', 'Tuning'),
+        ('mixer_', 'Mixer'), ('preset_', 'Preset'), ('gate_', 'Gate'),
+    )
+    _MIDI_SIM_PARAMS = frozenset({
+        'spacing', 'contrast', 'beam_width', 'center_x', 'center_y',
+        'tilt_x', 'tilt_y', 'defocus', 'noise', 'phase', 'anim_speed', 'blend',
+    })
+
+    def _midi_section_for(self, param_id):
+        """Human-readable section name for a parameter id (or '' if unknown)."""
+        # FX params share the 'Mix'/'Rate'/etc labels, so name the specific effect
+        # (fx_chorus_mix -> 'FX Chorus') to keep the indicator unambiguous.
+        if param_id.startswith('fx_'):
+            parts = param_id.split('_')
+            if len(parts) >= 2:
+                return f"FX {parts[1].capitalize()}"
+            return 'FX'
+        for prefix, name in self._MIDI_SECTION_PREFIXES:
+            if param_id.startswith(prefix):
+                return name
+        if param_id in self._MIDI_SIM_PARAMS:
+            return 'Simulator'
+        if param_id in ('line_pos', 'peak_threshold'):
+            return 'Analysis'
+        return ''
+
+    def _midi_activity_text(self, param_id):
+        """Build a 'Section · Name = value' readout for a MIDI-touched parameter."""
+        widget = self.midi_mapping._widgets.get(param_id)
+        section = self._midi_section_for(param_id)
+
+        # Name: prefer a slider's label, then a checkbox/button's text.
+        name = None
+        if widget is not None:
+            if hasattr(widget, 'label') and hasattr(widget.label, 'text'):
+                name = widget.label.text()
+            elif hasattr(widget, 'text'):
+                try:
+                    name = widget.text()
+                except Exception:
+                    name = None
+        if not name:
+            # Fall back to the id (strip a known prefix for readability)
+            name = param_id
+            if section:
+                for prefix, _ in self._MIDI_SECTION_PREFIXES:
+                    if param_id.startswith(prefix):
+                        name = param_id[len(prefix):] or param_id
+                        break
+            name = name.replace('_', ' ').title()
+
+        # Value: numeric for sliders, On/Off for checkboxes.
+        value = None
+        if widget is not None:
+            if hasattr(widget, 'label') and hasattr(widget, 'value') and hasattr(widget, 'decimals'):
+                try:
+                    value = f"{widget.value():.{widget.decimals}f}"
+                except Exception:
+                    value = None
+            elif hasattr(widget, 'isChecked'):
+                value = "On" if widget.isChecked() else "Off"
+
+        label = f"{section} · {name}" if section else name
+        return f"{label} = {value}" if value is not None else label
+
+    def _show_midi_activity(self, affected):
+        """Update the global MIDI indicator with every param the CC is driving.
+
+        A single CC can fan out to multiple parameters; list them one per line so
+        it's clear exactly what a knob is moving (e.g. reverb + something else).
+        """
+        if not hasattr(self, 'midi_activity_label') or not affected:
+            return
+        lines = [self._midi_activity_text(p) for p in affected]
+        text = "MIDI: " + lines[0]
+        for extra in lines[1:]:
+            text += "\n      " + extra  # align continuation lines under the first
+        self.midi_activity_label.setText(text)
+        # Briefly highlight, then settle back to the idle style so the eye catches it.
+        self.midi_activity_label.setStyleSheet(
+            "QLabel { background-color: #2d4a3a; color: #8fe0b0; padding: 4px 8px;"
+            " border-radius: 4px; font-family: 'Menlo', 'Monaco', 'Courier New';"
+            " font-size: 13px; font-weight: bold; }")
+        QTimer.singleShot(1000, self._settle_midi_activity)
+
+    def _settle_midi_activity(self):
+        """Revert the MIDI indicator to its resting (highlighted-off) style."""
+        if hasattr(self, 'midi_activity_label'):
+            self.midi_activity_label.setStyleSheet(
+                "QLabel { background-color: #1e1e1e; color: #aaaaaa; padding: 4px 8px;"
+                " border-radius: 4px; font-family: 'Menlo', 'Monaco', 'Courier New';"
+                " font-size: 13px; }")
 
     # === Session save/load ===
 
@@ -2365,6 +3269,12 @@ class SoniFringeWindow(QMainWindow):
         # Cmd+S to save session
         save_shortcut = QShortcut(QKeySequence.StandardKey.Save, self)
         save_shortcut.activated.connect(self._save_session)
+
+        # Cmd+M to toggle MIDI learn mode
+        midi_learn_shortcut = QShortcut(QKeySequence("Ctrl+M"), self)
+        midi_learn_shortcut.activated.connect(
+            lambda: self.midi_learn_btn.setChecked(not self.midi_learn_btn.isChecked())
+        )
 
     def _get_session_path(self):
         """Get path to session file."""
@@ -2380,7 +3290,7 @@ class SoniFringeWindow(QMainWindow):
         session = {
             'version': 1,
             # Audio state (from preset manager's capture)
-            'audio': self.preset_manager.capture_state(self.mixer),
+            'audio': self.preset_manager.capture_state(self.mixer, self.audio_engine.effects, self._capture_tuning_state()),
             # Audio device
             'audio_device': self.audio_device_combo.currentData(),
             'audio_device_name': self.audio_device_combo.currentText(),
@@ -2400,14 +3310,24 @@ class SoniFringeWindow(QMainWindow):
             'input': {
                 'brightness': self.cam_brightness.value(),
                 'contrast': self.cam_contrast.value(),
-                'flip_h': self.flip_h_cb.isChecked(),
-                'flip_v': self.flip_v_cb.isChecked(),
-                'auto_contrast': self.auto_contrast_cb.isChecked(),
+                'flip_h': self.flip_h_check.isChecked(),
+                'flip_v': self.flip_v_check.isChecked(),
+                'auto_contrast': self.auto_contrast_check.isChecked(),
             },
             # Preset transition time
             'preset_transition': self.preset_transition_spin.value(),
             # Source blend
             'source_blend': self.blend_slider.value(),
+            # Analysis settings
+            'analysis': {
+                'peak_prominence': self.peak_threshold_slider.value(),
+            },
+            # Fringe gate envelope
+            'gate': {
+                'attack_ms': self.gate_attack_slider.value(),
+                'release_ms': self.gate_release_slider.value(),
+                'sensitivity': self.gate_sensitivity_slider.value(),
+            },
             # Simulator settings
             'simulator': {
                 'pattern_type': self.pattern_type_combo.currentIndex(),
@@ -2425,6 +3345,7 @@ class SoniFringeWindow(QMainWindow):
             },
             # MIDI device
             'midi_port': self.midi_port_combo.currentText() if hasattr(self, 'midi_port_combo') else None,
+            'midi_invert_toggles': self.midi_invert_toggles.isChecked() if hasattr(self, 'midi_invert_toggles') else False,
         }
 
         try:
@@ -2464,7 +3385,10 @@ class SoniFringeWindow(QMainWindow):
 
             # Restore audio synth state
             if 'audio' in session:
-                self.preset_manager.apply_state(self.mixer, session['audio'])
+                self.preset_manager.apply_state(self.mixer, session['audio'], self.audio_engine.effects)
+                # Restore tuning state (UI-only, not handled by apply_state)
+                if 'tuning' in session['audio']:
+                    self._apply_tuning_state(session['audio']['tuning'])
                 self._sync_ui_from_mixer()
 
             # Restore input settings (camera corrections)
@@ -2475,11 +3399,11 @@ class SoniFringeWindow(QMainWindow):
                 if 'contrast' in inp:
                     self.cam_contrast.setValue(inp['contrast'])
                 if 'flip_h' in inp:
-                    self.flip_h_cb.setChecked(inp['flip_h'])
+                    self.flip_h_check.setChecked(inp['flip_h'])
                 if 'flip_v' in inp:
-                    self.flip_v_cb.setChecked(inp['flip_v'])
+                    self.flip_v_check.setChecked(inp['flip_v'])
                 if 'auto_contrast' in inp:
-                    self.auto_contrast_cb.setChecked(inp['auto_contrast'])
+                    self.auto_contrast_check.setChecked(inp['auto_contrast'])
 
             # Restore preset transition time
             if 'preset_transition' in session:
@@ -2488,6 +3412,26 @@ class SoniFringeWindow(QMainWindow):
             # Restore source blend
             if 'source_blend' in session:
                 self.blend_slider.setValue(session['source_blend'])
+
+            # Restore analysis settings (set slider + apply directly to be safe)
+            if 'analysis' in session:
+                analysis = session['analysis']
+                if 'peak_prominence' in analysis:
+                    self.peak_threshold_slider.setValue(analysis['peak_prominence'])
+                    self.analyzer.set_peak_prominence(analysis['peak_prominence'])
+
+            # Restore fringe gate envelope
+            if 'gate' in session:
+                g = session['gate']
+                if 'attack_ms' in g:
+                    self.gate_attack_slider.setValue(g['attack_ms'])
+                    self.audio_engine.set_gate_attack_ms(g['attack_ms'])
+                if 'release_ms' in g:
+                    self.gate_release_slider.setValue(g['release_ms'])
+                    self.audio_engine.set_gate_release_ms(g['release_ms'])
+                if 'sensitivity' in g:
+                    self.gate_sensitivity_slider.setValue(g['sensitivity'])
+                    self.audio_engine.set_gate_sensitivity(g['sensitivity'])
 
             # Restore simulator settings
             if 'simulator' in session:
@@ -2524,6 +3468,10 @@ class SoniFringeWindow(QMainWindow):
                         self.midi_port_combo.setCurrentIndex(i)
                         break
 
+            # Restore MIDI invert toggles setting
+            if 'midi_invert_toggles' in session and hasattr(self, 'midi_invert_toggles'):
+                self.midi_invert_toggles.setChecked(session['midi_invert_toggles'])
+
             print("Session loaded")
 
         except Exception as e:
@@ -2537,6 +3485,7 @@ class SoniFringeWindow(QMainWindow):
         self.audio_engine.stop()
         self.camera.stop()
         self.midi_input.stop()
+        self.midi_output.close()
         self.timer.stop()
         self.meter_timer.stop()
         self.midi_timer.stop()

@@ -57,9 +57,23 @@ class AdditiveSynth:
         # Parameter smoothing rate (for smooth preset transitions)
         self._param_smoothing = 0.02
 
+        # NEW: Sub-oscillator for warmth/body
+        self.sub_level = 0.0  # 0-1, mix level of sub
+        self._target_sub_level = 0.0
+        self.sub_octave = -1  # -1 = one octave below, -2 = two octaves below
+        self.sub_phase = 0.0
+
         # NEW: Intuitive mapping options
         self.pitch_follows_spacing = False  # When True, fringe spacing controls pitch
-        self.contrast_to_brightness = False  # When True, fringe contrast controls brightness
+        # On by default: clear fringes = bright sound, washed-out = muffled. This ties
+        # timbre directly to fringe visibility without changing additive's spectral
+        # character (unlike pitch_follows_spacing, which forces harmonic mode).
+        self.contrast_to_brightness = True  # When True, fringe contrast controls brightness
+        # Spacing -> timbre (NOT pitch): narrow fringes = bright, wide = dark. This
+        # lets you "hear the spacing" as a brightness sweep while pitch stays stable.
+        # Takes precedence over contrast_to_brightness when both are on (it owns
+        # brightness, leaving contrast free to drive loudness in the engine).
+        self.spacing_to_brightness = False
 
         # Spacing-to-pitch mapping parameters
         self._spacing_min = 10.0   # Narrow fringes (pixels) → high pitch
@@ -128,6 +142,11 @@ class AdditiveSynth:
             # Map contrast (0-1) to brightness (0.2-1.0) - never fully silent
             self._target_brightness = 0.2 + contrast * 0.8
 
+        # Intuitive mapping: spacing controls brightness (pitch stays stable).
+        # Applied after contrast so it wins when both are enabled.
+        if self.spacing_to_brightness and 'fringe_spacing' in fft_data:
+            self._update_brightness_from_spacing(fft_data['fringe_spacing'])
+
     def _update_pitch_from_spacing(self, spacing_pixels):
         """
         Update pitch based on fringe spacing.
@@ -157,6 +176,25 @@ class AdditiveSynth:
                 pitch * (i + 1) for i in range(self.num_oscillators)
             ])
 
+    def _update_brightness_from_spacing(self, spacing_pixels):
+        """
+        Map fringe spacing to brightness (timbre, not pitch).
+        Narrow fringes = bright, wide fringes = dark. Uses the same log spacing
+        range as the pitch mapping so it tracks consistently.
+        """
+        spacing = np.clip(spacing_pixels, self._spacing_min, self._spacing_max)
+        log_spacing = np.log(spacing)
+        log_min = np.log(self._spacing_min)
+        log_max = np.log(self._spacing_max)
+        # Inverted: narrow spacing -> 1 (bright), wide spacing -> 0 (dark)
+        t = 1.0 - (log_spacing - log_min) / (log_max - log_min)
+        # Keep a floor so wide fringes are dark but not fully muffled
+        self._target_brightness = 0.3 + t * 0.7
+
+    def set_spacing_to_brightness(self, enabled):
+        """Enable/disable spacing-to-brightness mapping (narrow=bright, wide=dark)."""
+        self.spacing_to_brightness = bool(enabled)
+
     def set_pitch_follows_spacing(self, enabled):
         """Enable/disable pitch-follows-spacing mode."""
         self.pitch_follows_spacing = bool(enabled)
@@ -164,9 +202,10 @@ class AdditiveSynth:
             # Enable harmonic mode for cleaner pitch tracking
             self.harmonic_mode = True
         else:
-            # Return to free mode
-            self.harmonic_mode = False
-            self._target_frequencies = self._calculate_frequencies()
+            # Don't automatically disable harmonic_mode - it's an independent setting
+            # Only recalculate frequencies if harmonic mode is also off
+            if not self.harmonic_mode:
+                self._target_frequencies = self._calculate_frequencies()
 
     def set_pitch_range(self, pitch_min, pitch_max):
         """Set the pitch range for spacing-to-pitch mapping."""
@@ -203,6 +242,7 @@ class AdditiveSynth:
         self.brightness += (self._target_brightness - self.brightness) * param_smooth
         self.tilt += (self._target_tilt - self.tilt) * param_smooth
         self.spread += (self._target_spread - self.spread) * param_smooth
+        self.sub_level += (self._target_sub_level - self.sub_level) * param_smooth
 
         # Smooth frequency transitions (prevents stepping when moving sliders fast)
         # Use a fixed per-buffer coefficient, NOT scaled by num_samples
@@ -227,10 +267,10 @@ class AdditiveSynth:
         active_phases = self.phases[active_indices]
 
         # Apply brightness filter directly to amplitudes (low-pass style)
-        # Works RELATIVE to active oscillators, not absolute position
-        if self.brightness < 1.0 and len(active_indices) > 1:
-            # Normalize to 0-1 range WITHIN active oscillators
-            x = np.linspace(0, 1, len(active_indices))
+        # Use ABSOLUTE oscillator positions (0 to num_oscillators) for consistency
+        if self.brightness < 1.0:
+            # Use absolute position in full oscillator range
+            x = active_indices / max(self.num_oscillators - 1, 1)  # 0-1 based on position
             # Cutoff position based on brightness
             cutoff = 0.05 + self.brightness * 0.95
             # Smooth rolloff above cutoff
@@ -238,13 +278,15 @@ class AdditiveSynth:
             active_amps = active_amps * brightness_curve
 
         # Apply tilt directly to amplitudes (pivot around center)
-        # Works RELATIVE to active oscillators
-        # Asymmetric: boost limited to +6dB, cut up to -18dB (avoids clipping)
-        if abs(self.tilt) > 0.01 and len(active_indices) > 1:
-            x = np.linspace(-1, 1, len(active_indices))  # -1 at lowest, +1 at highest active
+        # Use ABSOLUTE oscillator positions for consistent behavior
+        # Symmetric: +/- 6dB max to avoid drastic volume changes
+        if abs(self.tilt) > 0.01:
+            # Use absolute position: 0 = lowest osc, 1 = highest osc
+            x = active_indices / max(self.num_oscillators - 1, 1)
+            x = 2 * x - 1  # Convert to -1 to +1 range
             tilt_raw = self.tilt * x  # -1 to +1 range
-            # Asymmetric scaling: boost +6dB max, cut -18dB max
-            tilt_db = np.where(tilt_raw > 0, tilt_raw * 6, tilt_raw * 18)
+            # Symmetric +/- 6dB for more predictable volume
+            tilt_db = tilt_raw * 6
             tilt_curve = 10 ** (tilt_db / 20)
             active_amps = active_amps * tilt_curve
 
@@ -270,9 +312,37 @@ class AdditiveSynth:
         self.phases[active_indices] = (active_phases + phase_increments * num_samples) % (2 * np.pi)
 
         # Normalize by number of active oscillators to prevent clipping
+        # Use gentler normalization - sqrt is too aggressive for many oscillators
         num_active = len(active_indices)
         if num_active > 1:
-            output /= np.sqrt(num_active)  # RMS normalization
+            # Softer normalization: divide by num_active^0.3 instead of sqrt (^0.5)
+            # This keeps more volume while still preventing clipping
+            output /= (num_active ** 0.3)
+
+        # Apply output gain (reduced to prevent clipping when mixing)
+        output *= 0.7
+
+        # Add sub-oscillator for warmth/body
+        if self.sub_level > 0.01:
+            # Get the fundamental frequency (lowest active or harmonic fundamental)
+            if self.harmonic_mode:
+                sub_freq = self.fundamental * (2.0 ** self.sub_octave)
+            else:
+                sub_freq = self.min_freq * (2.0 ** self.sub_octave)
+
+            # Clamp to audible range
+            sub_freq = max(20.0, min(sub_freq, 200.0))
+
+            # Generate sub oscillator (pure sine for clean low end)
+            sub_phase_inc = 2 * np.pi * sub_freq / self.sample_rate
+            sub_phases = self.sub_phase + sub_phase_inc * np.arange(num_samples)
+            sub_osc = np.sin(sub_phases) * self.sub_level
+
+            # Update phase
+            self.sub_phase = (self.sub_phase + sub_phase_inc * num_samples) % (2 * np.pi)
+
+            # Mix sub with main output
+            output += sub_osc
 
         return output.astype(np.float32)
 
@@ -296,6 +366,14 @@ class AdditiveSynth:
     def set_tilt(self, value):
         """Set spectral tilt (-1 = boost lows, 0 = neutral, +1 = boost highs)."""
         self._target_tilt = np.clip(value, -1.0, 1.0)
+
+    def set_sub_level(self, value):
+        """Set sub-oscillator level (0 = off, 1 = full)."""
+        self._target_sub_level = np.clip(value, 0.0, 1.0)
+
+    def set_sub_octave(self, octave):
+        """Set sub-oscillator octave (-1 = one below, -2 = two below)."""
+        self.sub_octave = int(np.clip(octave, -2, -1))
 
     def set_fundamental(self, freq):
         """Set fundamental frequency for harmonic mode."""
@@ -337,6 +415,9 @@ class AdditiveSynth:
         self._target_tilt = 0.0
         self.spread = 0.0
         self._target_spread = 0.0
+        self.sub_level = 0.0
+        self._target_sub_level = 0.0
+        self.sub_phase = 0.0
         self.frequencies = self._calculate_frequencies()
         self._target_frequencies = self.frequencies.copy()
         self._target_min_freq = self.min_freq

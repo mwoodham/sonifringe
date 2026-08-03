@@ -54,12 +54,17 @@ class MotionSynth:
         # Threshold for triggering pulses (lower = more sensitive)
         self.motion_threshold = 0.02
 
-        # Output intensity/volume (default 2.0 for audible output)
-        self.intensity = 2.0
-        self._target_intensity = 2.0
+        # Output intensity/volume (reduced to prevent clipping)
+        self.intensity = 0.5
+        self._target_intensity = 0.5
 
         # Parameter smoothing rate
         self._param_smoothing = 0.02
+
+        # NEW: Brightness/filter control
+        self.brightness = 1.0  # 0.0 = dark/muffled, 1.0 = bright/full
+        self._target_brightness = 1.0
+        self._filter_state = 0.0
 
         # Output for modulating other synths
         self.modulation_output = 0.0
@@ -140,6 +145,7 @@ class MotionSynth:
         self.pulse_freq_audio += (self._target_pulse_freq_audio - self.pulse_freq_audio) * smooth
         self.intensity += (self._target_intensity - self.intensity) * smooth
         self.tremolo_depth += (self.target_tremolo_depth - self.tremolo_depth) * smooth
+        self.brightness += (self._target_brightness - self.brightness) * smooth
 
         # Phase increments
         tremolo_inc = 2 * np.pi * self.pulse_freq / self.sample_rate
@@ -208,6 +214,16 @@ class MotionSynth:
         # Apply intensity multiplier
         output *= self.intensity
 
+        # Apply brightness filter (low-pass)
+        if self.brightness < 1.0:
+            cutoff = 200 + self.brightness * 10000
+            alpha = np.exp(-2 * np.pi * cutoff / self.sample_rate)
+            from scipy.signal import lfilter
+            b = [1 - alpha]
+            a = [1, -alpha]
+            output, zf = lfilter(b, a, output, zi=[self._filter_state])
+            self._filter_state = zf[0]
+
         return output.astype(np.float32)
 
     def get_modulation(self):
@@ -253,6 +269,10 @@ class MotionSynth:
         """Set output intensity/volume (0-5 for boosting)."""
         self._target_intensity = intensity
 
+    def set_brightness(self, value):
+        """Set brightness/filter (0.0 = dark, 1.0 = bright)."""
+        self._target_brightness = np.clip(value, 0.0, 1.0)
+
     def sync_to_fundamental(self, freq, octave_offset=0):
         """
         Sync pulse pitch to a global fundamental frequency.
@@ -285,5 +305,8 @@ class MotionSynth:
         self._brown_state = 0.0
         self.pulse_freq_audio = 880.0
         self._target_pulse_freq_audio = 880.0
-        self.intensity = 2.0
-        self._target_intensity = 2.0
+        self.intensity = 0.5
+        self._target_intensity = 0.5
+        self.brightness = 1.0
+        self._target_brightness = 1.0
+        self._filter_state = 0.0

@@ -12,8 +12,8 @@ class LineProfileDisplay(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(100)
-        self.setMaximumHeight(150)
+        self.setMinimumHeight(55)
+        self.setMaximumHeight(75)
         self._line_data = np.zeros(512)
 
     def update_line(self, line_data):
@@ -30,19 +30,24 @@ class LineProfileDisplay(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # Background
-        painter.fillRect(self.rect(), QColor(10, 10, 10))
+        # Background (matching scope)
+        painter.fillRect(self.rect(), QColor(5, 10, 5))
 
-        # Draw grid
-        pen = QPen(QColor(40, 40, 40))
+        # Draw grid (matching scope style)
+        pen = QPen(QColor(20, 35, 20))
         painter.setPen(pen)
+        # Horizontal grid lines
         for i in range(1, 4):
             y = int(self.height() * i / 4)
             painter.drawLine(0, y, self.width(), y)
+        # Vertical divisions
+        for i in range(1, 4):
+            x = int(self.width() * i / 4)
+            painter.drawLine(x, 0, x, self.height())
 
         # Draw line profile
         if len(self._line_data) > 0:
-            pen = QPen(QColor(100, 150, 200))
+            pen = QPen(QColor(80, 200, 180))  # Cyan/teal
             pen.setWidth(1)
             painter.setPen(pen)
 

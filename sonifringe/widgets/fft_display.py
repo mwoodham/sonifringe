@@ -13,8 +13,8 @@ class FFTDisplay(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(120)
-        self.setMaximumHeight(200)
+        self.setMinimumHeight(55)
+        self.setMaximumHeight(80)
         self._magnitudes = np.zeros(64)
         self._num_bins = 64
         self._log_scale = True
@@ -87,16 +87,19 @@ class FFTDisplay(QWidget):
             bar_height = int(mag * (h - 2 * margin))
             y = h - margin - bar_height
 
-            # Gradient color based on frequency (low=blue, mid=cyan, high=purple)
+            # Gradient color based on frequency (low=cyan, mid=teal, high=green)
             ratio = i / len(mags)
             if ratio < 0.5:
-                r = int(60 + ratio * 80)
-                g = int(100 + ratio * 100)
-                b = int(180 - ratio * 60)
+                # Cyan to teal
+                r = int(60 - ratio * 20)
+                g = int(180 + ratio * 40)
+                b = int(200 - ratio * 60)
             else:
-                r = int(100 + (ratio - 0.5) * 160)
-                g = int(150 - (ratio - 0.5) * 100)
-                b = int(150 + (ratio - 0.5) * 60)
+                # Teal to green
+                t = (ratio - 0.5) * 2  # 0 to 1 for upper half
+                r = int(50 - t * 20)
+                g = int(200 + t * 35)
+                b = int(170 - t * 130)
 
             painter.fillRect(x, y, bar_width, bar_height, QColor(r, g, b))
 

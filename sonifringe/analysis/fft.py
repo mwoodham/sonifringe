@@ -20,7 +20,14 @@ class FFTAnalyzer:
         # Smoothed values for stability
         self._smoothed_spacing = 30.0
         self._smoothed_contrast = 0.5
+        self._smoothed_visibility = 0.0
         self.spacing_responsiveness = 0.4  # Higher = faster response (0.1-0.8)
+
+        # Peak detection sensitivity. Prominence is in raw intensity units (0-255):
+        # a peak must rise this far above its surroundings to count as a fringe.
+        # Higher = stricter (ignores laser speckle/noise), lower = more sensitive.
+        self.peak_prominence = 10.0
+        self.peak_min_distance = 5  # Minimum pixels between detected peaks
 
         # Cached interpolation indices for performance
         self._interp_indices = None
@@ -40,12 +47,16 @@ class FFTAnalyzer:
         else:
             return np.ones(size)
 
-    def analyze(self, line_data):
+    def analyze(self, line_data, contrast_line=None):
         """
         Perform FFT analysis on a line profile.
 
         Args:
-            line_data: 1D numpy array of intensity values
+            line_data: 1D numpy array of intensity values (the displayed/enhanced
+                line; used for spectrum, spacing and peak detection).
+            contrast_line: optional 1D array to measure contrast from instead of
+                line_data - e.g. the pre-tonal (un-stretched) signal, so contrast
+                reflects true optical fringe visibility rather than the enhanced view.
 
         Returns:
             dict containing:
@@ -55,6 +66,9 @@ class FFTAnalyzer:
                 - dominant_freq: Index of the dominant frequency bin
                 - spectral_centroid: Weighted average frequency
         """
+        # Store original length for peak coordinate scaling
+        original_length = len(line_data)
+
         # Resample to FFT size if needed (with cached indices for performance)
         if len(line_data) != self.fft_size:
             if self._last_input_size != len(line_data):
@@ -104,12 +118,37 @@ class FFTAnalyzer:
         else:
             centroid = 0
 
+        # Spectral fringe visibility: fraction of energy that is genuine fringe
+        # MODULATION rather than the smooth brightness envelope. Real patterns are
+        # chirped (a big low-frequency hump from the bright centre), so concentrating
+        # on the single dominant peak actually tracks the envelope and reads high when
+        # blurred. Instead, treat the lowest few bins as the envelope and measure how
+        # much energy lives above them: crisp, detailed fringes -> high; smeared -> low.
+        power = magnitudes ** 2  # DC already zeroed above
+        total_power = power.sum()
+        env_cut = 3  # bins 1..3 ~= the broad brightness envelope
+        if total_power > 1e-10 and len(power) > env_cut + 1:
+            fringe_power = power[env_cut + 1:].sum()
+            visibility = float(fringe_power / total_power)
+        else:
+            visibility = 0.0
+        self._smoothed_visibility += (visibility - self._smoothed_visibility) * 0.15
+
         # Store for temporal analysis
         self._prev_magnitudes = magnitudes_norm.copy()
 
-        # Measure fringe spacing and contrast from original line data
-        fringe_spacing = self.measure_fringe_spacing(line_data)
-        contrast = self.measure_contrast(line_data)
+        # Measure fringe spacing/peaks from the (enhanced) line. Measure contrast
+        # from the pre-tonal line when supplied, so it reflects true fringe
+        # visibility rather than the CLAHE/contrast-stretched view.
+        fringe_spacing, fringe_peaks = self.measure_fringe_spacing(line_data)
+        contrast = self.measure_contrast(
+            contrast_line if contrast_line is not None else line_data)
+
+        # Scale peaks back to original coordinate system if resampled
+        if len(line_data) != original_length and len(fringe_peaks) > 0:
+            scale_factor = original_length / len(line_data)
+            fringe_peaks = (fringe_peaks * scale_factor).astype(int)
+            fringe_spacing *= scale_factor
 
         return {
             'magnitudes': magnitudes_norm,
@@ -121,8 +160,10 @@ class FFTAnalyzer:
             'spectral_centroid': centroid,
             'num_bins': len(magnitudes),
             # New intuitive measurements
-            'fringe_spacing': fringe_spacing,  # In pixels
+            'fringe_spacing': fringe_spacing,  # In pixels (original image coordinates)
             'contrast': contrast,  # 0-1 visibility
+            'fringe_peaks': fringe_peaks,  # Peak positions in original image coordinates
+            'fringe_visibility': self._smoothed_visibility,  # 0-1 spectral purity
         }
 
     def get_bin_frequencies(self, sample_rate=1.0):
@@ -147,6 +188,15 @@ class FFTAnalyzer:
             self._interp_indices = None
             self._last_input_size = None
 
+    def set_peak_prominence(self, value):
+        """Set peak detection prominence threshold (raw intensity, ~1-60).
+
+        Higher rejects faint speckle/noise (fewer false fringes); lower is more
+        sensitive. This drives both the measured fringe count and the audio
+        fringe-presence gate.
+        """
+        self.peak_prominence = max(0.5, float(value))
+
     def set_window_type(self, window_type):
         """Update window function type."""
         if window_type != self.window_type:
@@ -161,7 +211,7 @@ class FFTAnalyzer:
             line_data: 1D numpy array of intensity values
 
         Returns:
-            Average fringe spacing in pixels (smoothed for stability)
+            Tuple of (average fringe spacing in pixels, peak positions array)
         """
         line = line_data.astype(float)
 
@@ -170,7 +220,8 @@ class FFTAnalyzer:
             line = np.convolve(line, self._blur_kernel, mode='same')
 
         # Find peaks (local maxima)
-        peaks, _ = signal.find_peaks(line, distance=5, prominence=10)
+        peaks, _ = signal.find_peaks(
+            line, distance=self.peak_min_distance, prominence=self.peak_prominence)
 
         if len(peaks) >= 2:
             # Calculate average spacing between consecutive peaks
@@ -192,7 +243,7 @@ class FFTAnalyzer:
                         spacing = len(line_data) / dom_idx
                         self._smoothed_spacing += (spacing - self._smoothed_spacing) * self.spacing_responsiveness
 
-        return self._smoothed_spacing
+        return self._smoothed_spacing, peaks
 
     def measure_contrast(self, line_data):
         """
@@ -215,7 +266,14 @@ class FFTAnalyzer:
         i_max = np.percentile(line, 95)  # Use percentiles to reduce noise sensitivity
         i_min = np.percentile(line, 5)
 
-        if (i_max + i_min) > 0:
+        # Check brightness floor - if the signal is too dim, contrast is meaningless
+        # (dark sensor noise can show high "contrast" but it's not real signal)
+        brightness = (i_max + i_min) / 2
+        brightness_floor = 10  # Minimum brightness (0-255) to consider valid signal
+
+        if brightness < brightness_floor:
+            contrast = 0
+        elif (i_max + i_min) > 0:
             contrast = (i_max - i_min) / (i_max + i_min)
         else:
             contrast = 0

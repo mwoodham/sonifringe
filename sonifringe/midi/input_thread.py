@@ -159,12 +159,22 @@ class MidiInputThread:
             except Exception as e:
                 if self.running:
                     self.last_error = str(e)
-                    self.status = f"Error: {e}"
+                    self.status = f"Disconnected: {e}"
+                    print(f"MIDI input error (device disconnected?): {e}")
+                    # Mark as not running so is_connected() returns False
+                    self.running = False
                 break
 
             # Small sleep to prevent CPU spinning
             import time
             time.sleep(0.001)
+
+        # Thread exiting - ensure state reflects this
+        if self.running:
+            # Loop exited unexpectedly (port became None)
+            self.running = False
+            self.status = "Disconnected"
+            print("MIDI input thread exited unexpectedly")
 
     def get_messages(self) -> List[Dict]:
         """

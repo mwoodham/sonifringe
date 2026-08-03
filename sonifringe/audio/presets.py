@@ -38,7 +38,9 @@ class PresetManager:
         self._interpolating = False
         self._interp_start_state: Optional[Dict] = None
         self._interp_target_state: Optional[Dict] = None
+        self._interp_effects_chain = None
         self._interp_progress = 0.0
+        self._last_applied_state: Optional[Dict] = None  # For UI sync during interpolation
         self.transition_time = 1.0  # seconds
 
         # Load existing presets
@@ -82,8 +84,8 @@ class PresetManager:
         except IOError as e:
             print(f"Warning: Could not save presets: {e}")
 
-    def capture_state(self, mixer) -> Dict[str, Any]:
-        """Capture current audio state from mixer."""
+    def capture_state(self, mixer, effects_chain=None, tuning_state=None) -> Dict[str, Any]:
+        """Capture current audio state from mixer, effects, and tuning."""
         state = {
             'mixer': {
                 'levels': dict(mixer.levels),
@@ -98,6 +100,10 @@ class PresetManager:
             'fm': self._capture_fm(mixer.synths['fm']),
             'motion': self._capture_motion(mixer.synths['motion']),
         }
+        if effects_chain:
+            state['effects'] = self._capture_effects(effects_chain)
+        if tuning_state:
+            state['tuning'] = tuning_state
         return state
 
     def _capture_additive(self, synth) -> Dict:
@@ -112,9 +118,13 @@ class PresetManager:
             'waveform': synth.waveform,
             'tilt': synth._target_tilt,
             'smoothing': synth.smoothing,
+            # Sub-oscillator
+            'sub_level': synth._target_sub_level,
+            'sub_octave': synth.sub_octave,
             # Intuitive mapping modes
             'pitch_follows_spacing': synth.pitch_follows_spacing,
             'contrast_to_brightness': synth.contrast_to_brightness,
+            'spacing_to_brightness': synth.spacing_to_brightness,
             # Pitch range for spacing mode
             'pitch_min': synth._pitch_min,
             'pitch_max': synth._pitch_max,
@@ -133,6 +143,14 @@ class PresetManager:
             'morph_rate': synth.morph_rate,
             'portamento': synth.portamento,
             'interpolation': synth.interpolation,
+            # Sub-oscillator
+            'sub_level': synth._target_sub_level,
+            'sub_octave': synth.sub_octave,
+            # Spread/unison
+            'spread': synth._target_spread,
+            'num_voices': synth.num_voices,
+            # Wave folding
+            'fold_amount': synth._target_fold_amount,
         }
 
     def _capture_fm(self, synth) -> Dict:
@@ -143,12 +161,17 @@ class PresetManager:
             'mod_ratio': synth._target_mod_ratio,
             'max_mod_index': synth._target_max_mod_index,
             'feedback': synth._target_feedback,
+            'chaos_smoothing': synth.chaos_smoothing,
             'mod_waveform': synth.mod_waveform,
             'op2_enabled': synth.op2_enabled,
             'op2_ratio': synth._target_op2_ratio,
             'op2_amount': synth._target_op2_amount,
             # Intuitive mapping
             'pitch_follows_spacing': synth.pitch_follows_spacing,
+            # Fringe -> FM timbre mappings (pitch-stable)
+            'peaks_to_depth': synth.peaks_to_depth,
+            'peaks_to_op2': synth.peaks_to_op2,
+            'spacing_to_harmonic_ratio': synth.spacing_to_harmonic_ratio,
             # Pitch range for spacing mode
             'pitch_min': synth._pitch_min,
             'pitch_max': synth._pitch_max,
@@ -163,12 +186,71 @@ class PresetManager:
             'intensity': synth._target_intensity,
             'waveform': synth.waveform,
             'attack': synth.attack,
+            'pulse_decay': synth.pulse_decay,
             'noise_type': synth.noise_type,
             'pulse_freq_audio': synth._target_pulse_freq_audio,
+            'brightness': synth._target_brightness,
         }
 
-    def apply_state(self, mixer, state: Dict[str, Any]):
-        """Apply a preset state to the mixer."""
+    def _capture_effects(self, effects_chain) -> Dict:
+        return {
+            'chorus': {
+                'enabled': effects_chain.chorus.enabled,
+                'mix': effects_chain.chorus.mix,
+                'rate': effects_chain.chorus._target_rate,
+                'depth': effects_chain.chorus._target_depth,
+            },
+            'delay': {
+                'enabled': effects_chain.delay.enabled,
+                'mix': effects_chain.delay.mix,
+                'time': effects_chain.delay._target_time,
+                'feedback': effects_chain.delay._target_feedback,
+                'damping': effects_chain.delay.damping,
+            },
+            'reverb': {
+                'enabled': effects_chain.reverb.enabled,
+                'mix': effects_chain.reverb.mix,
+                'decay': effects_chain.reverb.decay,
+                'damping': effects_chain.reverb.damping,
+            },
+        }
+
+    def _apply_effects(self, effects_chain, params: Dict):
+        if 'chorus' in params:
+            c = params['chorus']
+            if 'enabled' in c:
+                effects_chain.chorus.set_enabled(c['enabled'])
+            if 'mix' in c:
+                effects_chain.chorus.set_mix(c['mix'])
+            if 'rate' in c:
+                effects_chain.chorus.set_rate(c['rate'])
+            if 'depth' in c:
+                effects_chain.chorus.set_depth(c['depth'])
+        if 'delay' in params:
+            d = params['delay']
+            if 'enabled' in d:
+                effects_chain.delay.set_enabled(d['enabled'])
+            if 'mix' in d:
+                effects_chain.delay.set_mix(d['mix'])
+            if 'time' in d:
+                effects_chain.delay.set_time(d['time'])
+            if 'feedback' in d:
+                effects_chain.delay.set_feedback(d['feedback'])
+            if 'damping' in d:
+                effects_chain.delay.set_damping(d['damping'])
+        if 'reverb' in params:
+            r = params['reverb']
+            if 'enabled' in r:
+                effects_chain.reverb.set_enabled(r['enabled'])
+            if 'mix' in r:
+                effects_chain.reverb.set_mix(r['mix'])
+            if 'decay' in r:
+                effects_chain.reverb.set_decay(r['decay'])
+            if 'damping' in r:
+                effects_chain.reverb.set_damping(r['damping'])
+
+    def apply_state(self, mixer, state: Dict[str, Any], effects_chain=None):
+        """Apply a preset state to the mixer and effects."""
         if state is None:
             return
 
@@ -198,6 +280,10 @@ class PresetManager:
         if 'motion' in state:
             self._apply_motion(mixer.synths['motion'], state['motion'])
 
+        # Apply effects settings
+        if 'effects' in state and effects_chain:
+            self._apply_effects(effects_chain, state['effects'])
+
     def _apply_additive(self, synth, params: Dict):
         if 'min_freq' in params and 'max_freq' in params:
             synth.set_frequency_range(params['min_freq'], params['max_freq'])
@@ -214,11 +300,18 @@ class PresetManager:
             synth.set_tilt(params['tilt'])
         if 'smoothing' in params:
             synth.set_smoothing(params['smoothing'])
+        # Sub-oscillator
+        if 'sub_level' in params:
+            synth.set_sub_level(params['sub_level'])
+        if 'sub_octave' in params:
+            synth.set_sub_octave(params['sub_octave'])
         # Intuitive mappings
         if 'pitch_follows_spacing' in params:
             synth.set_pitch_follows_spacing(params['pitch_follows_spacing'])
         if 'contrast_to_brightness' in params:
             synth.set_contrast_to_brightness(params['contrast_to_brightness'])
+        if 'spacing_to_brightness' in params:
+            synth.set_spacing_to_brightness(params['spacing_to_brightness'])
         # Pitch range
         if 'pitch_min' in params and 'pitch_max' in params:
             synth.set_pitch_range(params['pitch_min'], params['pitch_max'])
@@ -237,13 +330,26 @@ class PresetManager:
         if 'smoothing' in params:
             synth.set_smoothing(params['smoothing'])
         if 'harmonics' in params:
-            synth.harmonics = params['harmonics']
+            synth.set_harmonics(params['harmonics'])
         if 'morph_rate' in params:
             synth.set_morph_rate(params['morph_rate'])
         if 'portamento' in params:
             synth.portamento = params['portamento']
         if 'interpolation' in params:
             synth.interpolation = params['interpolation']
+        # Sub-oscillator
+        if 'sub_level' in params:
+            synth.set_sub_level(params['sub_level'])
+        if 'sub_octave' in params:
+            synth.set_sub_octave(params['sub_octave'])
+        # Spread/unison
+        if 'spread' in params:
+            synth.set_spread(params['spread'])
+        if 'num_voices' in params:
+            synth.set_num_voices(params['num_voices'])
+        # Wave folding
+        if 'fold_amount' in params:
+            synth.set_fold_amount(params['fold_amount'])
 
     def _apply_fm(self, synth, params: Dict):
         if 'carrier_freq' in params:
@@ -257,6 +363,8 @@ class PresetManager:
             synth.set_max_mod_index(params['max_mod_index'])
         if 'feedback' in params:
             synth.set_feedback(params['feedback'])
+        if 'chaos_smoothing' in params:
+            synth.chaos_smoothing = params['chaos_smoothing']
         if 'mod_waveform' in params:
             synth.set_mod_waveform(params['mod_waveform'])
         if 'op2_enabled' in params:
@@ -268,6 +376,13 @@ class PresetManager:
         # Intuitive mapping
         if 'pitch_follows_spacing' in params:
             synth.set_pitch_follows_spacing(params['pitch_follows_spacing'])
+        # Fringe -> FM timbre mappings
+        if 'peaks_to_depth' in params:
+            synth.set_peaks_to_depth(params['peaks_to_depth'])
+        if 'peaks_to_op2' in params:
+            synth.set_peaks_to_op2(params['peaks_to_op2'])
+        if 'spacing_to_harmonic_ratio' in params:
+            synth.set_spacing_to_harmonic_ratio(params['spacing_to_harmonic_ratio'])
         # Pitch range
         if 'pitch_min' in params and 'pitch_max' in params:
             synth.set_pitch_range(params['pitch_min'], params['pitch_max'])
@@ -285,21 +400,25 @@ class PresetManager:
             synth.set_waveform(params['waveform'])
         if 'attack' in params:
             synth.set_attack(params['attack'])
+        if 'pulse_decay' in params:
+            synth.pulse_decay = params['pulse_decay']
         if 'noise_type' in params:
             synth.set_noise_type(params['noise_type'])
         if 'pulse_freq_audio' in params:
             synth.set_pitch(params['pulse_freq_audio'])
+        if 'brightness' in params:
+            synth.set_brightness(params['brightness'])
 
-    def save_preset(self, index: int, mixer) -> bool:
+    def save_preset(self, index: int, mixer, effects_chain=None, tuning_state=None) -> bool:
         """Save current state to a preset slot."""
         if not 0 <= index < self.NUM_PRESETS:
             return False
 
-        self.presets[index] = self.capture_state(mixer)
+        self.presets[index] = self.capture_state(mixer, effects_chain, tuning_state)
         self._save_presets()
         return True
 
-    def recall_preset(self, index: int, mixer, interpolate: bool = True) -> bool:
+    def recall_preset(self, index: int, mixer, effects_chain=None, tuning_state=None, interpolate: bool = True) -> bool:
         """Recall a preset, optionally interpolating."""
         if not 0 <= index < self.NUM_PRESETS:
             return False
@@ -310,13 +429,15 @@ class PresetManager:
 
         if interpolate and self.transition_time > 0:
             # Start interpolation
-            self._interp_start_state = self.capture_state(mixer)
+            self._interp_start_state = self.capture_state(mixer, effects_chain, tuning_state)
             self._interp_target_state = target
             self._interp_progress = 0.0
             self._interpolating = True
+            self._interp_effects_chain = effects_chain
         else:
             # Instant recall
-            self.apply_state(mixer, target)
+            self._last_applied_state = target
+            self.apply_state(mixer, target, effects_chain)
 
         return True
 
@@ -324,6 +445,8 @@ class PresetManager:
         """Update interpolation progress. Returns True if still interpolating."""
         if not self._interpolating:
             return False
+
+        effects_chain = getattr(self, '_interp_effects_chain', None)
 
         # Advance progress
         if self.transition_time > 0:
@@ -334,10 +457,12 @@ class PresetManager:
         if self._interp_progress >= 1.0:
             # Interpolation complete
             self._interp_progress = 1.0
-            self.apply_state(mixer, self._interp_target_state)
+            self._last_applied_state = self._interp_target_state
+            self.apply_state(mixer, self._interp_target_state, effects_chain)
             self._interpolating = False
             self._interp_start_state = None
             self._interp_target_state = None
+            self._interp_effects_chain = None
             return False
 
         # Interpolate and apply
@@ -346,7 +471,8 @@ class PresetManager:
             self._interp_target_state,
             self._interp_progress
         )
-        self.apply_state(mixer, interp_state)
+        self._last_applied_state = interp_state
+        self.apply_state(mixer, interp_state, effects_chain)
         return True
 
     def _interpolate_states(self, start: Dict, end: Dict, t: float) -> Dict:
@@ -364,12 +490,12 @@ class PresetManager:
             if isinstance(end_val, dict):
                 # Recursively interpolate nested dicts
                 result[key] = self._interpolate_states(start_val, end_val, t)
+            elif isinstance(end_val, bool):
+                # Switch booleans at midpoint (must check before int/float since bool is subclass of int)
+                result[key] = end_val if t >= 0.5 else start_val
             elif isinstance(end_val, (int, float)):
                 # Linear interpolation for numbers
                 result[key] = start_val + (end_val - start_val) * t
-            elif isinstance(end_val, bool):
-                # Switch booleans at midpoint
-                result[key] = end_val if t >= 0.5 else start_val
             else:
                 # For strings/other, switch at midpoint
                 result[key] = end_val if t >= 0.5 else start_val

@@ -35,6 +35,9 @@ class Mixer:
             'motion': 0.2
         }
 
+        # Previous levels for smoothing (prevents zipper noise)
+        self._prev_levels = dict(self.levels)
+
         # Channel mutes
         self.mutes = {
             'additive': False,
@@ -63,6 +66,7 @@ class Mixer:
         self.motion_modulates_additive = True
         self.motion_modulates_fm = True
         self.motion_mod_amount = 0.3
+        self._prev_motion_mod_factor = 1.0  # for per-sample ramp (prevents click)
 
         # Output metering
         self.channel_peaks = {name: 0.0 for name in self.synths}
@@ -102,8 +106,16 @@ class Mixer:
             # Generate audio
             outputs[name] = synth.generate(num_samples)
 
-            # Apply level
-            outputs[name] *= self.levels[name]
+            # Apply smoothed level (prevents zipper noise)
+            prev_level = self._prev_levels[name]
+            curr_level = self.levels[name]
+            if prev_level != curr_level:
+                # Create linear ramp from previous to current level
+                ramp = np.linspace(prev_level, curr_level, num_samples, dtype=np.float32)
+                outputs[name] *= ramp
+                self._prev_levels[name] = curr_level
+            else:
+                outputs[name] *= curr_level
 
             # Update peak meter
             peak = np.abs(outputs[name]).max()
@@ -111,27 +123,29 @@ class Mixer:
 
         # Get motion modulation
         motion_mod = self.synths['motion'].get_modulation()
+        mod_factor = 1.0 - (1.0 - motion_mod) * self.motion_mod_amount
 
-        # Apply motion modulation to other channels
+        # Ramp the modulation gain ACROSS the buffer instead of applying it as one
+        # scalar. Motion spikes when the line changes (e.g. a peak appearing), so a
+        # per-buffer scalar makes the amplitude step at the buffer boundary -> an
+        # audible click/"twang". A per-sample ramp keeps the amplitude continuous.
+        mod_ramp = np.linspace(self._prev_motion_mod_factor, mod_factor,
+                               num_samples, dtype=np.float32)
+        self._prev_motion_mod_factor = mod_factor
+
         if self.motion_modulates_additive:
-            mod_factor = 1.0 - (1.0 - motion_mod) * self.motion_mod_amount
-            outputs['additive'] *= mod_factor
+            outputs['additive'] *= mod_ramp
 
         if self.motion_modulates_fm:
-            mod_factor = 1.0 - (1.0 - motion_mod) * self.motion_mod_amount
-            outputs['fm'] *= mod_factor
+            outputs['fm'] *= mod_ramp
 
-        # Mix all channels
+        # Mix all channels (no auto-normalization - use faders to control levels)
         mixed = np.zeros(num_samples, dtype=np.float32)
         for output in outputs.values():
             mixed += output
 
-        # Normalize to prevent clipping
-        num_active = sum(1 for name in self.synths
-                        if self.levels[name] > 0 and not self.mutes[name]
-                        and (not any_solo or self.solos[name]))
-        if num_active > 1:
-            mixed /= np.sqrt(num_active)
+        # Soft limit to prevent harsh clipping when summing channels
+        mixed = np.tanh(mixed)
 
         # Update master peak
         self.master_peak = max(self.master_peak * 0.95, np.abs(mixed).max())

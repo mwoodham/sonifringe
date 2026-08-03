@@ -39,6 +39,9 @@ class MidiMappingManager:
         # Last used port (for auto-reconnect)
         self.last_port: Optional[str] = None
 
+        # Output port for CC feedback (set externally)
+        self._output_port = None
+
         # Load existing mappings
         self._load_mappings()
 
@@ -185,7 +188,12 @@ class MidiMappingManager:
         """
         Process incoming CC and update mapped widgets.
         Returns list of affected parameter IDs.
+        Ignores controller echoes of values we recently sent.
         """
+        # Suppress echoes from controller reflecting our output
+        if self._output_port is not None and self._output_port.is_echo(cc, value, channel):
+            return []
+
         key = (channel, cc)
         if key not in self._cc_to_params:
             return []
@@ -212,3 +220,46 @@ class MidiMappingManager:
     def get_all_mappings(self) -> Dict[str, Dict[str, int]]:
         """Get a copy of all mappings."""
         return self.mappings.copy()
+
+    # ─────────────────────────────────────────────────────────────────
+    # MIDI Output Feedback
+    # ─────────────────────────────────────────────────────────────────
+
+    def set_output_port(self, output_port):
+        """Set the MidiOutputPort instance for CC feedback."""
+        self._output_port = output_port
+
+    def send_feedback(self, param_id: str, normalized_value: float):
+        """
+        Send CC feedback for a parameter.
+        normalized_value: 0.0 to 1.0
+        """
+        if self._output_port is None or not self._output_port.is_open():
+            return
+        mapping = self.mappings.get(param_id)
+        if mapping is None:
+            return
+        midi_value = int(round(normalized_value * 127))
+        self._output_port.send_cc(mapping['cc'], midi_value, mapping['channel'])
+
+    def send_feedback_from_widget(self, param_id: str):
+        """Read the widget's current value, normalize, and send feedback."""
+        if param_id not in self._widgets or param_id not in self.mappings:
+            return
+        widget = self._widgets[param_id]
+        if hasattr(widget, 'value') and hasattr(widget, 'min_val') and hasattr(widget, 'max_val'):
+            val_range = widget.max_val - widget.min_val
+            if val_range > 0:
+                normalized = (widget.value() - widget.min_val) / val_range
+                self.send_feedback(param_id, normalized)
+        elif hasattr(widget, 'isChecked'):
+            checked = widget.isChecked()
+            # Respect global invert setting (matches MidiCheckBox input behavior)
+            if hasattr(widget, '_global_invert') and widget._global_invert:
+                checked = not checked
+            self.send_feedback(param_id, 1.0 if checked else 0.0)
+
+    def send_all_feedback(self):
+        """Send feedback for all mapped parameters."""
+        for param_id in self.mappings:
+            self.send_feedback_from_widget(param_id)

@@ -45,7 +45,7 @@ class FMSynth:
         self.mod_waveform = 'sine'  # 'sine', 'triangle', 'saw', 'square'
 
         # NEW: Second operator (modulator 2 -> modulator 1 -> carrier)
-        self.op2_enabled = False
+        self.op2_enabled = True  # Enabled by default - control with amount slider
         self.op2_ratio = 3.0  # Ratio relative to carrier
         self._target_op2_ratio = 3.0
         self.op2_amount = 0.5  # How much op2 modulates op1
@@ -65,6 +65,9 @@ class FMSynth:
         self.amplitude = 1.0
 
         # NEW: Intuitive mapping options
+        # Off by default: driving pitch from (slightly noisy) fringe spacing makes the
+        # pitch wander restlessly. We keep pitch stable and route spacing to TIMBRE
+        # instead (see spacing_to_ratio below / additive spacing_to_brightness).
         self.pitch_follows_spacing = False  # When True, fringe spacing controls carrier pitch
 
         # Spacing-to-pitch mapping parameters (same as additive for consistency)
@@ -72,6 +75,30 @@ class FMSynth:
         self._spacing_max = 150.0  # Wide fringes (pixels) → low pitch
         self._pitch_min = 55.0     # Hz (A1) for wide fringes
         self._pitch_max = 440.0    # Hz (A4) for narrow fringes
+
+        # Fringe-driven modulation options
+        self.contrast_to_mod = True  # Low contrast → more modulation (decoherence = complex)
+        self.contrast_sensitivity = 1.0  # How much contrast affects mod index (0-2)
+        self._current_contrast = 0.5  # Smoothed contrast value
+
+        self.spacing_to_ratio = False  # Legacy continuous fringe spacing -> mod ratio
+        self.spacing_ratio_amount = 0.5  # How much spacing affects ratio (0-1)
+        self._base_mod_ratio = 2.0  # Base ratio when spacing_to_ratio is enabled
+
+        # Pitch-stable timbral mappings from the scanned fringes (on by default):
+        #   peaks  -> brightness (mod depth) and 2nd-operator amount
+        #   spacing-> harmonic mod ratio, snapped to whole numbers (no warble)
+        self.peaks_to_depth = True
+        self.peaks_to_op2 = True
+        # Off by default: at higher mod depth the snapped ratio gets chaotic. Best
+        # enabled when mod depth is low - left as an opt-in for that case.
+        self.spacing_to_harmonic_ratio = False
+        self._peak_min = 2    # fringe count mapped to 0.0
+        self._peak_max = 16   # fringe count mapped to 1.0
+        self._max_harmonic_ratio = 8  # highest snapped integer ratio
+
+        # Chaos boost - amplifies the chaos signal for more dramatic response
+        self.chaos_boost = 1.0  # 1.0 = normal, 2.0 = double sensitivity
 
     def update(self, fft_data=None, line_data=None):
         """Update FM parameters from pattern analysis."""
@@ -121,8 +148,51 @@ class FMSynth:
                 hf_chaos = np.clip(hf_energy * 2.0, 0, 1)
                 self.chaos = self.chaos * 0.6 + hf_chaos * 0.4
 
-        # Map chaos to modulation index
-        self.target_mod_index = self.chaos * self.max_mod_index
+        # Apply chaos boost for more dramatic response
+        boosted_chaos = np.clip(self.chaos * self.chaos_boost, 0, 1)
+
+        # Start with chaos-based modulation
+        mod_from_chaos = boosted_chaos * self.max_mod_index
+
+        # Add contrast-based modulation (low contrast = more modulation)
+        # This creates the physical link: decoherence/turbulence = timbral complexity
+        mod_from_contrast = 0.0
+        if self.contrast_to_mod and fft_data is not None:
+            contrast = fft_data.get('contrast', 0.5)
+            # Smooth contrast for stability
+            self._current_contrast += (contrast - self._current_contrast) * 0.15
+            # Invert: low contrast (0) → high mod, high contrast (1) → low mod
+            # Scale by sensitivity and max_mod_index
+            contrast_mod = (1.0 - self._current_contrast) * self.contrast_sensitivity
+            mod_from_contrast = contrast_mod * self.max_mod_index * 0.5  # 50% of max contribution
+
+        # Peak count -> normalized 0..1. Used raw (snappy) - the per-sample mod-depth
+        # ramp below keeps the audio continuous, so no temporal smoothing is needed.
+        peaks_norm = self._peaks_norm(fft_data.get('num_peaks', 0)) if fft_data is not None else 0.0
+
+        # Peak count -> brightness: more fringes crossing the line = more sidebands
+        # (brighter/richer), fewer = purer. Pitch-stable (depth, not ratio).
+        mod_from_peaks = 0.0
+        if self.peaks_to_depth and fft_data is not None:
+            mod_from_peaks = peaks_norm * self.max_mod_index * 0.7
+
+        # Combine all modulation-depth contributions (clamped to keep it musical)
+        self.target_mod_index = min(
+            mod_from_chaos + mod_from_contrast + mod_from_peaks,
+            self.max_mod_index * 1.5)
+
+        # Peak count -> 2nd operator amount: more fringes = more harmonic complexity.
+        if self.peaks_to_op2 and self.op2_enabled and fft_data is not None:
+            self._target_op2_amount = peaks_norm
+
+        # Fringe spacing -> harmonic mod ratio, SNAPPED to whole-number ratios so the
+        # timbre shifts in clean musical steps (no continuous pitch warble).
+        if self.spacing_to_harmonic_ratio and fft_data is not None:
+            self._update_harmonic_ratio_from_spacing(fft_data.get('fringe_spacing', 30.0))
+        # Legacy continuous spacing->ratio (kept for anyone still using it)
+        elif self.spacing_to_ratio and fft_data is not None:
+            spacing = fft_data.get('fringe_spacing', 30.0)
+            self._update_ratio_from_spacing(spacing)
 
         # Intuitive mapping: pitch follows fringe spacing
         if self.pitch_follows_spacing and fft_data is not None:
@@ -152,6 +222,50 @@ class FMSynth:
 
         # Update target carrier frequency
         self.target_carrier_freq = pitch
+
+    def _update_ratio_from_spacing(self, spacing_pixels):
+        """
+        Update mod ratio based on fringe spacing.
+        Narrow fringes = higher ratio (brighter harmonics), wide = lower ratio (darker).
+        """
+        spacing = np.clip(spacing_pixels, self._spacing_min, self._spacing_max)
+
+        # Normalize spacing to 0-1 (inverted: narrow = 1, wide = 0)
+        t = 1.0 - (spacing - self._spacing_min) / (self._spacing_max - self._spacing_min)
+
+        # Map to ratio range: wide fringes → ratio near base, narrow → higher ratio
+        # Base ratio + up to 6x additional based on spacing and amount
+        ratio_offset = t * 6.0 * self.spacing_ratio_amount
+        self._target_mod_ratio = self._base_mod_ratio + ratio_offset
+
+    def _peaks_norm(self, num_peaks):
+        """Normalize a fringe-peak count to 0..1 over the expected range."""
+        span = max(1, self._peak_max - self._peak_min)
+        return float(np.clip((num_peaks - self._peak_min) / span, 0.0, 1.0))
+
+    def _update_harmonic_ratio_from_spacing(self, spacing_pixels):
+        """
+        Map fringe spacing to a WHOLE-NUMBER mod ratio (1..N).
+        Narrow fringes -> higher harmonic ratio (brighter), wide -> lower.
+        Snapping to integers keeps the FM harmonic so the perceived pitch holds
+        steady and only the timbre steps as you scrub - no continuous warble.
+        """
+        spacing = np.clip(spacing_pixels, self._spacing_min, self._spacing_max)
+        t = 1.0 - (spacing - self._spacing_min) / (self._spacing_max - self._spacing_min)
+        ratio = int(round(1 + t * (self._max_harmonic_ratio - 1)))  # 1..N
+        self._target_mod_ratio = float(max(1, ratio))
+
+    def set_peaks_to_depth(self, enabled):
+        """Enable/disable peak-count -> FM brightness (mod depth)."""
+        self.peaks_to_depth = bool(enabled)
+
+    def set_peaks_to_op2(self, enabled):
+        """Enable/disable peak-count -> 2nd-operator amount."""
+        self.peaks_to_op2 = bool(enabled)
+
+    def set_spacing_to_harmonic_ratio(self, enabled):
+        """Enable/disable spacing -> snapped whole-number mod ratio."""
+        self.spacing_to_harmonic_ratio = bool(enabled)
 
     def set_pitch_follows_spacing(self, enabled):
         """Enable/disable pitch-follows-spacing mode."""
@@ -185,11 +299,9 @@ class FMSynth:
         self.feedback += (self._target_feedback - self.feedback) * smooth
         self.max_mod_index += (self._target_max_mod_index - self.max_mod_index) * smooth
         self.op2_ratio += (self._target_op2_ratio - self.op2_ratio) * smooth
-        self.op2_amount += (self._target_op2_amount - self.op2_amount) * smooth
         # Faster pitch tracking when pitch follows spacing
         pitch_smooth = 0.3 if self.pitch_follows_spacing else smooth
         self.carrier_freq += (self.target_carrier_freq - self.carrier_freq) * pitch_smooth
-        self.mod_index += (self.target_mod_index - self.mod_index) * self.chaos_smoothing
 
         # Pre-calculate phase increments
         carrier_phase_inc = 2 * np.pi * self.carrier_freq / self.sample_rate
@@ -197,6 +309,18 @@ class FMSynth:
 
         # Generate sample indices
         t = np.arange(num_samples)
+
+        # Ramp modulation depth and op2 amount ACROSS the buffer (per-sample) rather
+        # than stepping once per buffer. A per-buffer step makes (mod_index * mod_signal)
+        # jump at the buffer boundary -> an audible click, which gets worse when fringe
+        # motion makes the target swing harder. A ramp keeps the phase argument continuous
+        # (each buffer starts where the last ended).
+        mod_end = self.mod_index + (self.target_mod_index - self.mod_index) * self.chaos_smoothing
+        mod_index_ramp = np.linspace(self.mod_index, mod_end, num_samples, dtype=np.float32)
+        self.mod_index = mod_end
+        op2_end = self.op2_amount + (self._target_op2_amount - self.op2_amount) * smooth
+        op2_amount_ramp = np.linspace(self.op2_amount, op2_end, num_samples, dtype=np.float32)
+        self.op2_amount = op2_end
 
         # Calculate phase arrays
         carrier_phases = self.carrier_phase + carrier_phase_inc * t
@@ -207,7 +331,7 @@ class FMSynth:
         if self.op2_enabled and self.op2_amount > 0.001:
             op2_phase_inc = 2 * np.pi * (self.carrier_freq * self.op2_ratio) / self.sample_rate
             op2_phases = self.op2_phase + op2_phase_inc * t
-            op2_mod = np.sin(op2_phases) * self.op2_amount * self.mod_index
+            op2_mod = np.sin(op2_phases) * op2_amount_ramp * mod_index_ramp
             self.op2_phase = (self.op2_phase + op2_phase_inc * num_samples) % (2 * np.pi)
 
         # Modulator with feedback and op2
@@ -218,11 +342,14 @@ class FMSynth:
             self.mod_waveform
         )
 
-        # Carrier with FM
+        # Carrier with FM (per-sample mod-index ramp keeps the phase continuous)
         output = self._generate_waveform_vectorized(
-            carrier_phases + self.mod_index * mod_signal,
+            carrier_phases + mod_index_ramp * mod_signal,
             self.carrier_waveform
         ) * self.amplitude
+
+        # Scale output to prevent clipping when mixing
+        output *= 0.5
 
         # Update phases for next buffer
         self.carrier_phase = (self.carrier_phase + carrier_phase_inc * num_samples) % (2 * np.pi)
@@ -295,6 +422,28 @@ class FMSynth:
         """Set portamento/glide time (0 = instant, 1 = slow)."""
         self.portamento = np.clip(value, 0.0, 1.0)
 
+    def set_contrast_to_mod(self, enabled):
+        """Enable/disable contrast-based modulation (low contrast = more mod)."""
+        self.contrast_to_mod = bool(enabled)
+
+    def set_contrast_sensitivity(self, value):
+        """Set contrast sensitivity (0-2). Higher = more modulation from low contrast."""
+        self.contrast_sensitivity = np.clip(value, 0.0, 2.0)
+
+    def set_spacing_to_ratio(self, enabled):
+        """Enable/disable spacing-to-ratio mapping (narrow fringes = higher harmonics)."""
+        self.spacing_to_ratio = bool(enabled)
+        if enabled:
+            self._base_mod_ratio = self.mod_ratio  # Store current ratio as base
+
+    def set_spacing_ratio_amount(self, value):
+        """Set how much spacing affects mod ratio (0-1)."""
+        self.spacing_ratio_amount = np.clip(value, 0.0, 1.0)
+
+    def set_chaos_boost(self, value):
+        """Set chaos boost/sensitivity (1.0 = normal, higher = more dramatic response)."""
+        self.chaos_boost = np.clip(value, 0.5, 4.0)
+
     def sync_to_fundamental(self, freq, octave_offset=0):
         """
         Sync carrier to a global fundamental frequency.
@@ -335,3 +484,11 @@ class FMSynth:
         self._target_op2_ratio = 3.0
         self.op2_amount = 0.5
         self._target_op2_amount = 0.5
+        self.chaos_boost = 1.0
+        self.contrast_sensitivity = 1.0
+        self._current_contrast = 0.5
+        self.spacing_ratio_amount = 0.5
+        self._base_mod_ratio = 2.0
+        self.peaks_to_depth = True
+        self.peaks_to_op2 = True
+        self.spacing_to_harmonic_ratio = False

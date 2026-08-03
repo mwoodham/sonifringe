@@ -6,6 +6,7 @@ from .fm import FMSynth
 from .motion import MotionSynth
 from .mixer import Mixer
 from .presets import PresetManager
+from .effects import EffectsChain, Chorus, Delay, Reverb
 from .utils import generate_waveform, PitchSpacingMixin
 
 __all__ = [
@@ -16,6 +17,10 @@ __all__ = [
     'MotionSynth',
     'Mixer',
     'PresetManager',
+    'EffectsChain',
+    'Chorus',
+    'Delay',
+    'Reverb',
     'generate_waveform',
     'PitchSpacingMixin',
 ]

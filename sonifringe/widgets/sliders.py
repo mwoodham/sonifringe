@@ -15,6 +15,7 @@ class LabeledSlider(QWidget):
     valueChanged = pyqtSignal(float)
     midiMappingRequested = pyqtSignal(str)  # param_id - emitted when clicked in learn mode
     midiMappingCleared = pyqtSignal(str)    # param_id - emitted when right-clicked in learn mode
+    feedbackNeeded = pyqtSignal(str)        # param_id - emitted when UI change needs MIDI feedback
 
     def __init__(self, label, min_val, max_val, default, decimals=2,
                  show_label=True, show_value=True, parent=None):
@@ -25,9 +26,11 @@ class LabeledSlider(QWidget):
 
         # MIDI mapping state
         self._midi_param_id: Optional[str] = None
+        self._companion_label: Optional[QLabel] = None  # external label to tint when mapped
         self._midi_learn_mode = False      # Global learn mode active
         self._midi_awaiting_cc = False     # This widget selected, waiting for CC
         self._midi_mapped = False          # Has a mapping assigned
+        self._from_midi = False            # True during MIDI-originated value changes
 
         # Pulse animation for awaiting state
         self._pulse_timer: Optional[QTimer] = None
@@ -39,7 +42,7 @@ class LabeledSlider(QWidget):
 
         # Label
         self.label = QLabel(label)
-        self.label.setMinimumWidth(80)
+        self.label.setMinimumWidth(70)
         if show_label and label:
             layout.addWidget(self.label)
 
@@ -55,6 +58,7 @@ class LabeledSlider(QWidget):
         self.value_label = QLabel(self._format_value(default))
         self.value_label.setObjectName("value_label")
         self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.value_label.setMinimumWidth(50)
         if show_value:
             layout.addWidget(self.value_label)
 
@@ -82,6 +86,9 @@ class LabeledSlider(QWidget):
         value = self._slider_to_value(pos)
         self.value_label.setText(self._format_value(value))
         self.valueChanged.emit(value)
+        # Request MIDI feedback for non-MIDI-originated changes
+        if not self._from_midi and self._midi_mapped and self._midi_param_id:
+            self.feedbackNeeded.emit(self._midi_param_id)
 
     def value(self):
         """Get current value."""
@@ -123,6 +130,11 @@ class LabeledSlider(QWidget):
     def setMidiParamId(self, param_id: str):
         """Set parameter ID for MIDI mapping."""
         self._midi_param_id = param_id
+
+    def setCompanionLabel(self, label):
+        """Attach an external label that should tint blue when this control is mapped."""
+        self._companion_label = label
+        self._update_midi_style()
 
     def getMidiParamId(self) -> Optional[str]:
         """Get the parameter ID."""
@@ -166,10 +178,18 @@ class LabeledSlider(QWidget):
         """
         Apply MIDI CC value (0-127) to slider.
         Uses signal blocking to prevent feedback loops.
+        Respects enabled state - MIDI is ignored when widget is disabled.
         """
+        # Don't apply MIDI if widget is disabled
+        if not self.isEnabled():
+            return
+
         # Map MIDI 0-127 to parameter range
         normalized = midi_value / 127.0
         value = self.min_val + normalized * (self.max_val - self.min_val)
+
+        # Set flag to suppress MIDI output feedback
+        self._from_midi = True
 
         # Block signals to prevent feedback loop
         self.slider.blockSignals(True)
@@ -182,19 +202,31 @@ class LabeledSlider(QWidget):
         # Emit valueChanged once for synth update
         self.valueChanged.emit(value)
 
+        self._from_midi = False
+
     def _update_midi_style(self):
         """Update visual style based on MIDI state."""
         if self._midi_awaiting_cc:
             # Pulsing border - waiting for CC (handled by animation)
             pass  # Animation handles this
         elif self._midi_mapped:
-            # Subtle indicator - has mapping (blue left border)
-            self.setStyleSheet("border-left: 3px solid #6a8aaa; padding-left: 4px;")
+            # Mapped: tint the value text (and any companion label) blue (no
+            # border/padding, so layout and column alignment stay put).
+            self.setStyleSheet("")
+            self.value_label.setStyleSheet("color: #5a9bd8; font-weight: bold;")
+            if self._companion_label is not None:
+                self._companion_label.setStyleSheet("color: #5a9bd8; font-weight: bold;")
         elif self._midi_learn_mode:
             # Clickable state - dashed border
+            self.value_label.setStyleSheet("")
+            if self._companion_label is not None:
+                self._companion_label.setStyleSheet("")
             self.setStyleSheet("border: 1px dashed #888888; border-radius: 4px; padding: 2px;")
         else:
             # Normal state - clear any custom styling
+            self.value_label.setStyleSheet("")
+            if self._companion_label is not None:
+                self._companion_label.setStyleSheet("")
             self.setStyleSheet("")
 
     def _start_pulse_animation(self):

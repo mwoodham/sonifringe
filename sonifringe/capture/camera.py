@@ -36,6 +36,13 @@ class CameraCapture:
         self.flip_h = False
         self.flip_v = False
         self.auto_contrast = False
+        # Geometry-only frame (post ROI/flip/resize, pre tonal corrections), kept
+        # so true fringe contrast can be measured without the CLAHE/contrast stretch.
+        self._frame_pretonal = None
+        # Adaptive histogram equalizer for auto-contrast. clipLimit caps how much
+        # local contrast can be amplified (higher = stronger but noisier); the
+        # tile grid sets the neighbourhood size for the local equalization.
+        self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
         # Region of interest (normalized 0-1)
         self.roi_x = 0.0  # offset from center
@@ -278,6 +285,14 @@ class CameraCapture:
 
         return frame
 
+    def get_frame_pretonal(self) -> Optional[np.ndarray]:
+        """Get the most recent geometry-corrected frame from before tonal corrections.
+
+        Populated by get_frame(); shares the returned frame's geometry but skips
+        CLAHE/brightness/contrast, so it reflects true (unstretched) fringe contrast.
+        """
+        return self._frame_pretonal
+
     def get_frame_raw(self) -> Optional[np.ndarray]:
         """Get the raw frame without corrections."""
         with self._frame_lock:
@@ -297,22 +312,34 @@ class CameraCapture:
         if self.flip_v:
             frame = cv2.flip(frame, 0)
 
-        # Auto-contrast (histogram normalization)
-        if self.auto_contrast:
-            frame = cv2.equalizeHist(frame)
-
-        # Brightness and contrast
-        # new_pixel = contrast * pixel + brightness
-        if self.brightness != 0 or self.contrast != 1.0:
-            frame = frame.astype(np.float32)
-            frame = self.contrast * frame + self.brightness
-            frame = np.clip(frame, 0, 255).astype(np.uint8)
-
-        # Resize to target resolution if specified
+        # Resize to target resolution first (geometry), so the pre-tonal snapshot
+        # below shares the exact geometry of the returned frame.
         if self.target_width is not None and self.target_height is not None:
             if frame.shape[0] != self.target_height or frame.shape[1] != self.target_width:
                 frame = cv2.resize(frame, (self.target_width, self.target_height),
                                  interpolation=cv2.INTER_LINEAR)
+
+        # Snapshot the geometry-only frame BEFORE the tonal corrections below.
+        # Auto-contrast/CLAHE stretches everything to full range, which pins the
+        # measured fringe contrast at ~100%; this snapshot lets us measure the
+        # true optical contrast on the unstretched signal (same line coordinates).
+        self._frame_pretonal = frame.copy()
+
+        # Auto-contrast: CLAHE (adaptive local equalization).
+        # Unlike global equalizeHist, CLAHE boosts local fringe contrast while
+        # the clip limit caps amplification so highlights don't bloom or wash out.
+        if self.auto_contrast:
+            frame = self._clahe.apply(frame)
+
+        # Brightness and contrast.
+        # Contrast pivots around the frame mean so dark bands get darker while
+        # light bands get lighter (true contrast), instead of scaling from black
+        # which just brightens and blows out the highlights.
+        if self.brightness != 0 or self.contrast != 1.0:
+            frame = frame.astype(np.float32)
+            pivot = float(frame.mean())
+            frame = self.contrast * (frame - pivot) + pivot + self.brightness
+            frame = np.clip(frame, 0, 255).astype(np.uint8)
 
         return frame
 
@@ -351,8 +378,8 @@ class CameraCapture:
         self.brightness = np.clip(value, -100, 100)
 
     def set_contrast(self, value: float):
-        """Set contrast adjustment (0.5 to 2.0)."""
-        self.contrast = np.clip(value, 0.5, 2.0)
+        """Set contrast adjustment (0.5 to 4.0, pivots around frame mean)."""
+        self.contrast = np.clip(value, 0.5, 4.0)
 
     def set_roi(self, x: float, y: float, zoom: float):
         """Set region of interest (x, y offset -1 to 1, zoom 1.0+)."""
