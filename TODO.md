@@ -5,6 +5,14 @@
 - [ ] **Dedicated feedback exciter/speaker on the breadboard** — a separate physical transducer whose only job is closing the acoustic loop, independent of the audience PA. Loop gain becomes a performable parameter.
 - [ ] **Feedback send in the engine** — route a *separate mix* to the exciter output channel (needs multi-channel interface or asymmetric L/R use), with its own gain fader, MIDI-mappable. Key insight from live testing: low frequencies couple into the structure and pulse satisfyingly; higher octaves kill the fringes. A low-weighted exciter mix (sub + motion pulses) widens the usable sonic range of the room mix dramatically, since the room mix no longer has to be the feedback path.
 
+## v2 sequencing (agreed after Phase 1 review, 2026-08-04)
+
+Phase 1 (feature bus) is **done** on branch `v2/feature-bus` — see V2_REPORT.md. Merge to `main` after the Bengaluru performance, after an interactive speakers+camera pass on the branch. Rehearse and perform on one deliberately chosen checkout.
+
+- [ ] **Phase 2a — analysis worker thread + frame-pipeline extraction.** Analysis currently runs on the UI thread (16 ms QTimer in app.py) — UI interaction starves the feature stream mid-performance, and 2D analyzers would freeze the UI. Extract the frame pipeline (source → blend → line extraction → analyze → publish) into its own class running on a worker thread; UI consumes bus snapshots for display. Add a frame timestamp/sequence number to the bus so consumers can detect staleness (installation mode: dead camera ⇒ silence, not a frozen drone).
+- [ ] **Phase 2b — mapping on the publish side + time-based smoothing.** Move `mixer.update()` out of the audio callback to the analysis worker (callback becomes pure generate-and-mix). Centralize temporal smoothing in seconds, not per-call coefficients — translating existing tuned values (0.15/frame @ 60 fps ≈ 100 ms; 0.4 ≈ 33 ms) to preserve the musical feel. Add a deterministic/seeded test mode enabling golden-render regression (diff actual rendered samples before/after migrations).
+- [ ] **Phase 2c — first 2D analyzers** (polar FFT first: cheapest, fixes the orientation limitation; then Zernike). Synth signature unification happens here, one synth at a time, guarded by golden renders.
+
 ## SoniFringe v2 — full-2D analysis modes
 
 Guiding principle: sonification must *convey* information — direct, intuitive, explainable. No smoke and mirrors.
@@ -23,7 +31,15 @@ Guiding principle: sonification must *convey* information — direct, intuitive,
 
 ## Optics experiments (Bengaluru residency)
 
-- [ ] Confirm radial fringes: slide the +300 mm expander lens a few mm *closer* to the −50 mm lens (breaks the 250 mm afocal spacing → gentle divergence), set a 5–30 mm arm mismatch on the stage, null the tilt until rings close.
-- [ ] Wavelength measurement demo: count rings vs micrometer travel, λ = 2d/N (expect 244 nm per ring at 488 nm).
-- [ ] Coherence-length measurement: contrast vs stage position; look for periodic contrast revivals (multi-mode diode signature).
+- [x] **Radial fringes CONFIRMED (2026-08-05).** Gentle defocus was far too little — the beam must be strongly diverging. Working arrangement: −50 removed, +300 close against the cube beamsplitter (positive lens near BS, no collimation). Ring density ∝ divergence × arm mismatch; weaker lenses (back in London studio) allow trading divergence for arm mismatch.
+- [x] **Contrast revivals CONFIRMED** — periodic high-contrast returns across the full stage travel (multimode comb rephasing). Measure revival spacing → laser cavity optical length = spacing/2.
+- [ ] Wavelength measurement demo: count ring **collapses at the centre** during travel (NOT before/after totals — density stays constant, rings recycle from the edge), λ = 2d/N. Slow-mo video counting works; steady-wind audible version: centre blinks at f = 2v/λ.
 - [ ] Note: zero-tilt breathing field has <2 peaks → fringe gate closes. Decide: gate toggle in UI for that demo, or treat silence as the point.
+
+## Performance polish (pre-performance, after Phase 2a)
+
+- [x] **Feedback speaker on breadboard CONFIRMED working** as independent controllable feedback level (via 3.5 mm splitter for now — both outputs carry the same mono mix; the *different-mix* send needs a multi-out interface, see Feedback control section).
+- [ ] **Pitch glide control.** Current pitch changes use fixed one-pole smoothing (additive: 0.3/0.15 per buffer; FM: 0.3/0.1; waveform: 0.1) — an exponential fast-then-crawl that sounds "software-y." Expose a glide control per synth (or global): time in ms (converted to per-buffer coefficient), plus consider a *constant-rate* glide mode (linear in log-frequency, semitones/sec — sounds like intentional portamento rather than settling autotune). Note: `WaveformSynth.portamento` exists but is currently dangling (setter stored, never applied in generate()) — wire it or remove it.
+- [ ] **Ring-counter readout** for the wavelength demo: track central-intensity cycles of the bullseye, display running count N (and λ estimate given entered micrometer travel). Workshop tool; small widget or analysis-terminal line.
+- [ ] Matthew's performance/UI niggle list (to be collected) — keep minimal, essentials only.
+- [ ] **Radial (polar) analysis toggle** — workshop demo only, default off, performance stays on line-profile mode.
