@@ -15,6 +15,7 @@ from PyQt6.QtGui import QIcon, QShortcut, QKeySequence
 
 from .generator import InterferenceGenerator
 from .analysis import FFTAnalyzer, LineProfileAnalyzer
+from .pipeline import FramePipeline, AnalysisWorker
 from .audio import AudioEngine, Mixer, PresetManager
 from .capture import CameraCapture
 from .midi import MidiInputThread, MidiOutputPort, MidiMappingManager, MidiLearnController
@@ -65,15 +66,23 @@ class SoniFringeWindow(QMainWindow):
 
         # Initialize camera capture
         self.camera = CameraCapture()
-        self.source_blend = 0.0  # 0 = simulator, 1 = camera
+        self.source_blend = 0.0  # UI-side mirror; the pipeline holds the live value
+
+        # Analysis pipeline + worker thread (Phase 2a): analysis runs off the
+        # UI thread; the UI consumes FeatureBus snapshots and the pipeline's
+        # display holder. UI controls configure the pipeline via plain scalar
+        # writes (or pipeline.configure() for structural changes).
+        self.pipeline = FramePipeline(
+            generator=self.generator,
+            camera=self.camera,
+            analyzers=self.analyzers,
+            feature_bus=self.audio_engine.feature_bus,
+        )
+        self.analysis_worker = AnalysisWorker(self.pipeline, target_fps=60.0)
 
         # Animation state
         self.animating = False
         self.animation_speed = 0.05
-
-        # Smoothed line position (inverted: fader up = line up)
-        self._line_pos_target = 0.5
-        self._line_pos_current = 0.5
 
         # Setup UI
         self._setup_ui()
@@ -81,9 +90,9 @@ class SoniFringeWindow(QMainWindow):
         # Setup status bar for performance monitoring
         self._setup_status_bar()
 
-        # Setup update timer (pattern + analysis)
+        # Setup update timer (display refresh; analysis runs on the worker)
         self.timer = QTimer()
-        self.timer.timeout.connect(self._update_pattern)
+        self.timer.timeout.connect(self._update_displays)
         self.timer.start(16)  # ~60 fps for smoother UI
 
         # Setup meter update timer (faster for smooth meters)
@@ -105,8 +114,11 @@ class SoniFringeWindow(QMainWindow):
         # Load last session (if exists)
         self._load_session()
 
-        # Initial pattern
-        self._update_pattern()
+        # Start analysis (after session load so restored slider values apply)
+        self.analysis_worker.start()
+
+        # Initial display refresh
+        self._update_displays()
 
     def _setup_ui(self):
         """Setup the user interface."""
@@ -750,7 +762,8 @@ class SoniFringeWindow(QMainWindow):
         self.fft_size_combo.addItems(['256', '512', '1024', '2048'])
         self.fft_size_combo.setCurrentText('512')
         self.fft_size_combo.currentTextChanged.connect(
-            lambda v: self.analyzer.set_fft_size(int(v)))
+            lambda v: self.pipeline.configure(
+                lambda: self.analyzer.set_fft_size(int(v))))
         fft_size_row.addWidget(self.fft_size_combo)
         fft_layout.addLayout(fft_size_row)
 
@@ -759,7 +772,8 @@ class SoniFringeWindow(QMainWindow):
         self.window_combo = QComboBox()
         self.window_combo.addItems(['hann', 'blackman', 'hamming', 'none'])
         self.window_combo.currentTextChanged.connect(
-            lambda v: self.analyzer.set_window_type(v))
+            lambda v: self.pipeline.configure(
+                lambda: self.analyzer.set_window_type(v)))
         window_row.addWidget(self.window_combo)
         fft_layout.addLayout(window_row)
 
@@ -778,7 +792,7 @@ class SoniFringeWindow(QMainWindow):
             "Lower = more sensitive.\n"
             "Also controls the audio fringe-presence gate.")
         self.peak_threshold_slider.valueChanged.connect(
-            lambda v: self.analyzer.set_peak_prominence(v))
+            lambda v: self.analyzer.set_peak_prominence(v))  # scalar write - lock-free per convention
         fft_layout.addWidget(self.peak_threshold_slider)
 
         layout.addWidget(fft_group)
@@ -2182,14 +2196,18 @@ class SoniFringeWindow(QMainWindow):
 
     def _on_blend_changed(self, value):
         """Handle source blend slider change."""
-        self.source_blend = value
+        self.source_blend = value          # UI-side mirror (status bar)
+        self.pipeline.source_blend = value  # live value read by the worker
 
     def _on_resolution_changed(self, index):
         """Handle resolution dropdown change."""
         resolution = self.resolution_combo.currentData()
         if resolution:
             width, height = resolution
-            self.generator.set_resolution(width, height)
+            # Structural change (swaps generator meshgrids) - run under the
+            # pipeline lock so the worker isn't mid-generate.
+            self.pipeline.configure(
+                lambda: self.generator.set_resolution(width, height))
 
     def _on_flip_changed(self):
         """Handle flip checkbox changes."""
@@ -2261,32 +2279,25 @@ class SoniFringeWindow(QMainWindow):
 
     def _on_line_position_changed(self, value):
         """Handle line position change. Inverted so fader up = line up."""
-        self._line_pos_target = 1.0 - value
+        self.pipeline.line_pos_target = 1.0 - value
 
     def _toggle_animation(self, checked):
         """Toggle phase animation."""
         self.animating = checked
         self.animate_btn.setText("Stop" if checked else "Animate")
 
-    def _update_pattern(self):
-        """Update the pattern display and feed audio engine."""
-        import time
+    def _update_displays(self):
+        """Refresh displays from the worker's output (UI thread only).
 
-        # Track video FPS
-        self._frame_count += 1
-        current_time = time.time()
-        if self._last_fps_time is not None and current_time - self._last_fps_time >= 1.0:
-            self._current_fps = self._frame_count / (current_time - self._last_fps_time)
-            self._frame_count = 0
-            self._last_fps_time = current_time
-        elif self._last_fps_time is None:
-            self._last_fps_time = current_time
-            self._current_fps = 0
-
+        Analysis runs on the AnalysisWorker thread; this timer handler only
+        consumes: the FeatureBus snapshot for measurement widgets and the
+        pipeline's display holder for the pattern/line views. The UI renders
+        the same values the audio hears - one analysis, two consumers.
+        """
         # Update preset interpolation
         self._update_preset_interpolation()
 
-        # Animate phase if enabled
+        # Animate phase if enabled (scalar write; the worker picks it up)
         if self.animating:
             self.generator.phase += self.animation_speed
             if self.generator.phase > 2 * np.pi:
@@ -2296,75 +2307,28 @@ class SoniFringeWindow(QMainWindow):
             self.phase_slider.setValue(self.generator.phase)
             self.phase_slider.slider.blockSignals(False)
 
-        # Get camera pattern if available
-        cam_pattern = None
+        # Latest processed frame/line from the worker
+        display = self.pipeline.get_display()
+
+        # Camera status label
         if self.camera.is_running():
-            cam_pattern = self.camera.get_frame()
-            # Update camera status with detailed info
-            status = self.camera.get_status()
-            self.camera_status.setText(status)
-            if cam_pattern is None:
+            self.camera_status.setText(self.camera.get_status())
+            if display is not None and not display['cam_active']:
                 self.camera_status.setStyleSheet("color: #a77;")  # Red-ish for problems
             else:
                 self.camera_status.setStyleSheet("color: #7a7;")  # Green for working
 
-        # Skip simulator when fully crossfaded to camera (performance optimization)
-        sim_pattern = None
-        if self.source_blend >= 1.0 and cam_pattern is not None:
-            pattern = cam_pattern
-        else:
-            # Generate simulator pattern
-            sim_pattern = self.generator.generate()
+        if display is not None:
+            self.pattern_display.update_pattern(display['pattern'])
+            self.pattern_display.set_line_position(display['line_pos'])
+            self.line_display.update_line(display['line'])
 
-            # Blend sources based on blend slider
-            if cam_pattern is not None and self.source_blend > 0:
-                # Resize camera to match simulator resolution if needed
-                if cam_pattern.shape != sim_pattern.shape:
-                    cam_pattern = cv2.resize(cam_pattern,
-                                            (sim_pattern.shape[1], sim_pattern.shape[0]),
-                                            interpolation=cv2.INTER_LINEAR)
-
-                # Blend: output = sim * (1-blend) + cam * blend
-                blend = self.source_blend
-                pattern = (sim_pattern.astype(float) * (1 - blend) +
-                          cam_pattern.astype(float) * blend).astype(np.uint8)
-            else:
-                pattern = sim_pattern
-
-        # Update pattern display
-        self.pattern_display.update_pattern(pattern)
-
-        # Smooth line position toward target (~60fps, smooth factor gives ~100ms glide)
-        self._line_pos_current += (self._line_pos_target - self._line_pos_current) * 0.15
-        line_pos = self._line_pos_current
-        self.pattern_display.set_line_position(line_pos)
-        line = self.generator.get_line(pattern, line_pos)
-        self.line_display.update_line(line)
-
-        # Build a pre-tonal contrast line so measured contrast reflects TRUE optical
-        # fringe visibility (the camera's auto-contrast/CLAHE otherwise pins it ~100%).
-        contrast_line = None
-        if cam_pattern is not None and self.source_blend > 0:
-            cam_raw = self.camera.get_frame_pretonal()
-            if cam_raw is not None:
-                if cam_raw.shape != pattern.shape:
-                    cam_raw = cv2.resize(cam_raw, (pattern.shape[1], pattern.shape[0]),
-                                         interpolation=cv2.INTER_LINEAR)
-                cam_raw_line = self.generator.get_line(cam_raw, line_pos)
-                if self.source_blend >= 1.0 or sim_pattern is None:
-                    contrast_line = cam_raw_line
-                else:
-                    sim_line = self.generator.get_line(sim_pattern, line_pos)
-                    b = self.source_blend
-                    contrast_line = (sim_line.astype(float) * (1 - b) +
-                                     cam_raw_line.astype(float) * b)
-
-        # Run the analyzer list (FFT/fringe/motion analysis; contrast from the
-        # pre-tonal line when available) and merge their feature output.
-        context = {'contrast_line': contrast_line}
-        features = {}
-        for analyzer in self.analyzers:
-            features.update(analyzer.analyze(pattern, line, context))
+        # Measurement widgets read the same snapshot the audio consumes
+        features = self.audio_engine.get_features()
+        self._current_fps = features.get('meta.pipeline_fps', 0.0)
+        self._pipeline_ms = features.get('meta.pipeline_ms', 0.0)
+        if 'fft.magnitudes' not in features:
+            return  # worker hasn't produced a full analysis yet
 
         # Update FFT display
         self.fft_display.update_spectrum(features['fft.magnitudes'])
@@ -2396,10 +2360,6 @@ class SoniFringeWindow(QMainWindow):
             num_peaks=features['fringe.num_peaks'],
             visibility=features.get('fringe.visibility', 0.0)
         )
-
-        # Publish merged features to the audio engine's feature bus
-        if self.audio_engine.running:
-            self.audio_engine.publish_features(features)
 
     # === Presets ===
 
@@ -2757,10 +2717,9 @@ class SoniFringeWindow(QMainWindow):
         self.status_source = QLabel("Source: Simulator")
         status_bar.addPermanentWidget(self.status_source)
 
-        # Frame counter for FPS calculation
-        self._frame_count = 0
-        self._last_fps_time = None
-        self._current_fps = 0
+        # Analysis pipeline rate (read from meta.pipeline_fps/_ms features)
+        self._current_fps = 0.0
+        self._pipeline_ms = 0.0
 
     def _update_status_bar(self):
         """Update status bar with current performance stats."""
@@ -2794,9 +2753,9 @@ class SoniFringeWindow(QMainWindow):
             self.status_audio_cpu.setText("Audio: stopped")
             self.status_audio_cpu.setStyleSheet("color: #888;")
 
-        # Video FPS (calculated in _update_pattern)
+        # Analysis rate (published by the worker as meta.pipeline_fps/_ms)
         fps = self._current_fps
-        self.status_video_fps.setText(f"Video: {fps:.0f} fps")
+        self.status_video_fps.setText(f"Analysis: {fps:.0f} fps ({self._pipeline_ms:.1f}ms)")
         if fps < 20:
             self.status_video_fps.setStyleSheet("color: #f44;")
         elif fps < 30:
@@ -3476,6 +3435,8 @@ class SoniFringeWindow(QMainWindow):
         # Auto-save session on close
         self._save_session()
 
+        # Stop the analysis worker before the camera it reads from
+        self.analysis_worker.stop()
         self.audio_engine.stop()
         self.camera.stop()
         self.midi_input.stop()

@@ -63,6 +63,14 @@ class AudioEngine:
         self.gate_attack_coef = 0.05   # open (rising) speed
         self.gate_release_coef = 0.30  # close (falling) speed
 
+        # Stale-feature gate (default OFF - a behavior change when enabled).
+        # When on, the gate closes if the newest published features are older
+        # than the threshold: dead camera / stalled analysis => silence
+        # instead of a frozen drone. Uses 'meta.time' (time.monotonic()) that
+        # the analysis pipeline publishes with every feature set.
+        self.stale_gate_enabled = False
+        self.stale_gate_threshold = 0.5  # seconds
+
         # Global effects chain
         self.effects = EffectsChain(sample_rate)
 
@@ -140,8 +148,10 @@ class AudioEngine:
             if 'underflow' in str(status).lower():
                 self.underrun_count += 1
 
-        # Get latest data
-        data = self.get_data()
+        # Get latest data (one snapshot feeds both the legacy-shaped mixer
+        # dict and the staleness metadata check below)
+        features = self.feature_bus.snapshot()
+        data = features_to_legacy(features)
 
         # Generate audio from each synth
         output = np.zeros(frames, dtype=np.float32)
@@ -160,7 +170,13 @@ class AudioEngine:
         num_peaks = fft.get('num_peaks', self.min_fringe_peaks) if fft else self.min_fringe_peaks
         has_signal = contrast >= self.signal_gate_threshold
         has_fringes = (not self.fringe_gate_enabled) or num_peaks >= self.min_fringe_peaks
-        if not (has_signal and has_fringes):
+        # Optional stale-feature gate (default off; see __init__).
+        is_stale = False
+        if self.stale_gate_enabled:
+            feature_time = features.get('meta.time')
+            is_stale = (feature_time is None or
+                        (time_module.monotonic() - feature_time) > self.stale_gate_threshold)
+        if not (has_signal and has_fringes) or is_stale:
             target_gate = 0.0
         elif self.confidence_to_level:
             # Scale volume with fringe clarity (contrast). Faint = quiet, clear = full.
@@ -288,6 +304,19 @@ class AudioEngine:
     def set_confidence_to_level(self, enabled):
         """Enable/disable proportional loudness from fringe clarity (contrast)."""
         self.confidence_to_level = bool(enabled)
+
+    def set_stale_gate_enabled(self, enabled):
+        """Enable/disable the stale-feature gate (default off).
+
+        When enabled, output is muted if the analysis pipeline hasn't
+        published features within the threshold - installation-mode
+        insurance: dead camera => silence, not a frozen drone.
+        """
+        self.stale_gate_enabled = bool(enabled)
+
+    def set_stale_gate_threshold(self, seconds):
+        """Set the feature-age threshold (seconds) for the stale gate."""
+        self.stale_gate_threshold = max(0.05, float(seconds))
 
     def set_gate_sensitivity(self, value):
         """Set how easily contrast reaches full volume (0-1).
